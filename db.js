@@ -105,6 +105,9 @@ const DEFAULTS = {
   rate: 0.9,
   voiceF: '',
   voiceM: '',
+  voiceVariety: true,
+  accentMix: false,
+  showKo: true,
   opicLevel: 'IH',
   usage: { inTok: 0, outTok: 0, usd: 0, month: '' },
 };

@@ -30,9 +30,37 @@ export async function pickVoice(speaker) {
   const female = !speaker || FEMALE.has(speaker);
   const wanted = female ? s.voiceF : s.voiceM;
   let v = list.find(x => x.voiceURI === wanted);
+  // Accent mix: give some characters a different English locale (UK, Australia...) so they stand apart.
+  if (!v && s.accentMix && speaker) {
+    const loc = ACCENT[speaker] || pickBy(speaker, ['en-US', 'en-US', 'en-GB', 'en-AU', 'en-CA']);
+    v = list.find(x => x.lang.replace('_', '-') === loc && (female ? !guessMale(x) : !guessFemale(x)))
+      || list.find(x => x.lang.replace('_', '-') === loc);
+  }
   if (!v) v = list.find(x => x.lang.replace('_', '-') === 'en-US' && (female ? guessFemale(x) : guessMale(x)));
   if (!v) v = list.find(x => x.lang.replace('_', '-') === 'en-US') || list[0];
   return v || null;
+}
+
+// Android Chrome usually exposes only ONE voice per language, so male/female voices can't be chosen.
+// Pitch and speed still work, so every character gets their own pitch/speed "profile".
+const PROFILE = {
+  Rachel: { pitch: 1.2, rate: 1.0 }, Monica: { pitch: 1.05, rate: 1.06 }, Phoebe: { pitch: 1.45, rate: 0.95 },
+  Ross: { pitch: 0.78, rate: 0.95 }, Joey: { pitch: 0.6, rate: 1.0 }, Chandler: { pitch: 0.92, rate: 1.08 },
+};
+const ACCENT = { Rachel: 'en-US', Monica: 'en-US', Ross: 'en-US', Joey: 'en-US', Phoebe: 'en-AU', Chandler: 'en-GB' };
+function pickBy(name, arr) {
+  let h = 0;
+  for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return arr[h % arr.length];
+}
+export function voiceProfile(speaker) {
+  if (!speaker) return { pitch: 1, rate: 1 };
+  if (PROFILE[speaker]) return PROFILE[speaker];
+  const female = FEMALE.has(speaker);
+  return {
+    pitch: pickBy(speaker, female ? [1.12, 1.3, 1.0, 1.38] : [0.7, 0.85, 0.65, 0.95]),
+    rate: pickBy(speaker + '~', [0.96, 1.0, 1.04]),
+  };
 }
 
 let speakToken = 0;
@@ -51,7 +79,9 @@ export async function speak(text, { speaker = '', rate } = {}) {
     await new Promise(resolve => {
       const u = new SpeechSynthesisUtterance(c);
       if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-US';
-      u.rate = rate || s.rate || 0.9;
+      const pf = s.voiceVariety === false ? { pitch: 1, rate: 1 } : voiceProfile(speaker);
+      u.pitch = pf.pitch;
+      u.rate = Math.min(2, (rate || s.rate || 0.9) * pf.rate);
       u.onend = u.onerror = () => resolve();
       speechSynthesis.speak(u);
     });
