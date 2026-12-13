@@ -209,3 +209,9 @@ body.hide-ko .ko, body.hide-ko .kobar { display: none; }
 .yt-wrap { position: sticky; top: 58px; z-index: 10; aspect-ratio: 16 / 9; background: #000; border-radius: var(--radius); overflow: hidden; margin-bottom: 10px; }
 .yt-wrap iframe, .yt-wrap #ytp { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 .list a.cur-seg { background: var(--hl); }
+.sync-box { position: relative; max-height: 42vh; overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; margin-top: 8px; }
+.sync-btn { justify-content: flex-start; text-align: left; min-height: 52px; min-width: 0; }
+.sync-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seg-mine .tx { filter: blur(6px); }
+.list a.dim { opacity: .4; }
+.ln.has-yt .sp::after { content: " 🎬"; }

@@ -227,8 +227,9 @@ async function viewEpisode(id, lineArg) {
   if (!ep) { setHeader('에피소드', { back: true }); view.innerHTML = '<div class="empty">에피소드를 찾을 수 없어요.</div>'; return; }
   const s0 = await db.settings();
   setHeader(`${ep.id}. ${ep.title.replace(/^The One /i, '… ')}`, { back: true,
-    right: `${koBtnHtml(s0.showKo !== false)} <button class="btn sm" data-act="ytSearch" title="유튜브에서 이 화 찾기">🎬</button>` });
+    right: `${koBtnHtml(s0.showKo !== false)} <button class="btn sm" data-act="ytSearch" title="유튜브 영상">🎬</button>` });
   const ko = (await db.get('kv', 'ko:' + id)) || [];
+  const ytLines = new Set((await ytClips()).filter(c => c.ep === id).flatMap(c => c.segs.filter(g => g.idx != null).map(g => g.idx)));
   const savedKeys = new Set((await db.allKeys('saved')).filter(k => String(k).startsWith(id + ':')));
   const speakers = MAIN.filter(m => ep.lines.some(l => l[0] === m));
   const st = { filter: '', selected: lineArg ? Number(lineArg) : -1, playing: false, token: 0, gap: true, hideMine: true, mode: 'listen' };
@@ -256,7 +257,7 @@ async function viewEpisode(id, lineArg) {
          <button class="btn sm primary" data-act="makeKo" id="makeKoBtn">${ko.length ? '이어서 만들기' : '한글 해석 만들기'}</button></div>`
       : '<span class="muted">이 화는 한글 해석이 없어요. PC 크롬에서 해석을 만든 뒤 설정 → 🇰🇷 한글 해석에서 파일로 옮겨 주세요.</span>'}</div>`}
     <div class="script" id="script">${ep.lines.map((l, i) => l[0]
-      ? `<div class="ln${savedKeys.has(`${id}:${i}`) ? ' saved' : ''}" data-i="${i}" data-act="line"><span class="sp ${spClass(l[0])}">${esc(l[0])}</span><span class="tx">${fmtLine(l[1])}</span><span class="ko">${esc(ko[i] || '')}</span></div>`
+      ? `<div class="ln${savedKeys.has(`${id}:${i}`) ? ' saved' : ''}${ytLines.has(i) ? ' has-yt' : ''}" data-i="${i}" data-act="line"><span class="sp ${spClass(l[0])}">${esc(l[0])}</span><span class="tx">${fmtLine(l[1])}</span><span class="ko">${esc(ko[i] || '')}</span></div>`
       : `<div class="ln note" data-i="${i}">${esc(l[1])}<span class="ko">${esc(ko[i] || '')}</span></div>`).join('')}</div>`;
 
   const lineEls = $$('.ln', $('#script'));
@@ -312,7 +313,7 @@ async function viewEpisode(id, lineArg) {
     openLineSheet(ep, i, savedKeys, () => { lineEls.forEach((x, k) => x.classList.toggle('saved', savedKeys.has(`${id}:${k}`))); }, j => { st.selected = j; mark(j); });
   };
   actions.play = () => (st.playing ? stopPlay() : startPlay());
-  actions.ytSearch = () => window.open('https://www.youtube.com/results?search_query=' + encodeURIComponent('friends ' + ep.title), '_blank');
+  actions.ytSearch = () => { if (st.playing) stopPlay(); ytEpisodeSheet(ep); };
   let koStop = false;
   onLeave(() => { koStop = true; });
   actions.makeKo = async el => {
@@ -384,6 +385,11 @@ async function openLineSheet(ep, i, savedKeys, onSavedChange, onMove) {
   const key = `${ep.id}:${i}`;
   const tr = await db.get('trans', key);
   const mko = ((await db.get('kv', 'ko:' + ep.id)) || [])[i] || '';
+  let ytHit = null;
+  for (const c of await ytClips()) {
+    const g = c.ep === ep.id && c.segs.find(x => x.idx === i);
+    if (g) { ytHit = { c, g }; break; }
+  }
 
   const html = `
     <div class="row between small muted"><span><span class="${spClass(sp)}"><b>${esc(sp)}</b></span> · ${esc(ep.id)}</span>
@@ -399,6 +405,7 @@ async function openLineSheet(ep, i, savedKeys, onSavedChange, onMove) {
       <button class="btn" data-act="save" id="saveBtn"><b>${savedKeys.has(key) ? '★' : '☆'}</b>${savedKeys.has(key) ? '저장됨' : '문장장'}</button>
     </div>
     <div id="checkRes"></div>
+    ${ytHit ? `<a class="btn primary block" style="margin-top:10px" href="#/yt/${ytHit.c.id}/${ytHit.g.id}">🎬 영상 속 실제 목소리로 연습</a>` : ''}
     <div class="row" style="margin-top:10px">
       <button class="btn soft grow" data-act="mean" id="meanBtn">💡 뜻 · 표현 풀이</button>
       <a class="btn soft grow" href="#/write/${ep.id}/${i}">✍️ 작문 연습</a>
@@ -1427,6 +1434,18 @@ async function ytClips() { return (await db.get('kv', 'ytClips')) || []; }
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 function fmtT(t) { const m = Math.floor(t / 60); return `${m}:${(t - m * 60).toFixed(1).padStart(4, '0')}`; }
 
+async function addYtClip(url, epId = '') {
+  const v = parseYtId(url);
+  if (!v) { toast('유튜브 링크가 아니에요'); return null; }
+  const list = await ytClips();
+  let c = list.find(x => x.v === v);
+  if (!c) { c = { id: uid(), v, title: '', ep: epId, segs: [], created: Date.now() }; list.unshift(c); }
+  else if (epId && !c.ep) c.ep = epId;
+  await db.put('kv', list, 'ytClips');
+  return c;
+}
+const normText = t => String(t).toLowerCase().replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
 async function viewYtList() {
   setHeader('유튜브 따라 말하기', { back: true });
   const clips = await ytClips();
@@ -1436,23 +1455,29 @@ async function viewYtList() {
       <p class="small muted">유튜브에서 프렌즈 영상을 찾아 <b>공유 → 링크 복사</b>를 한 뒤 아래에 붙여 넣어 주세요. 영상은 내려받지 않고 유튜브 플레이어로 바로 재생해요. 인터넷이 연결되어 있어야 해요.</p>
       <input type="text" id="ytUrl" placeholder="https://youtu.be/..." autocomplete="off">
       <div class="row" style="margin-top:8px"><button class="btn primary grow" data-act="add">추가</button><button class="btn grow" data-act="find">유튜브에서 찾기</button></div>
+      <p class="small muted" style="margin:8px 0 0">💡 대본을 보다가 위의 🎬 버튼으로 추가하면 그 화와 바로 연결돼요.</p>
     </div>
     ${clips.length ? `<div class="list">${clips.map(c => `<a href="#/yt/${c.id}" class="chev"><div class="grow"><div>${esc(c.title || '(제목은 영상을 열면 채워져요)')}</div>
-      <div class="small muted">구간 ${c.segs.length}개</div></div></a>`).join('')}</div>`
+      <div class="small muted">${c.ep ? `📜 ${esc(c.ep)}화 · ` : ''}구간 ${c.segs.length}개</div></div></a>`).join('')}</div>`
       : '<div class="empty">아직 추가한 영상이 없어요.</div>'}`;
   actions.find = () => window.open('https://www.youtube.com/results?search_query=' + encodeURIComponent('friends scene'), '_blank');
-  actions.add = async () => {
-    const v = parseYtId($('#ytUrl').value);
-    if (!v) { toast('유튜브 링크가 아니에요'); return; }
-    const list = await ytClips();
-    const dup = list.find(c => c.v === v);
-    if (dup) { go('#/yt/' + dup.id); return; }
-    const c = { id: uid(), v, title: '', segs: [], created: Date.now() };
-    list.unshift(c);
-    await db.put('kv', list, 'ytClips');
-    go('#/yt/' + c.id);
-  };
+  actions.add = async () => { const c = await addYtClip($('#ytUrl').value); if (c) go('#/yt/' + c.id); };
   $('#ytUrl').onkeydown = e => { if (e.key === 'Enter') actions.add(); };
+}
+
+/** Sheet from the episode screen: videos linked to this episode, or add one. */
+async function ytEpisodeSheet(ep) {
+  const linked = (await ytClips()).filter(c => c.ep === ep.id);
+  openSheet(`
+    <h3 style="margin-top:0">🎬 ${esc(ep.id)}화 유튜브 영상</h3>
+    ${linked.length ? `<div class="list">${linked.map(c => `<a href="#/yt/${c.id}" class="chev"><div class="grow">${esc(c.title || '영상')}<div class="small muted">구간 ${c.segs.length}개</div></div></a>`).join('')}</div>` : ''}
+    <p class="small muted">유튜브에서 이 화 장면을 찾아 <b>공유 → 링크 복사</b> 후 붙여 넣으면 이 화의 대본과 바로 연결돼요.</p>
+    <button class="btn block" data-act="find">🔍 유튜브에서 이 화 찾기</button>
+    <input type="text" id="epYtUrl" placeholder="https://youtu.be/..." autocomplete="off" style="margin-top:8px">
+    <button class="btn primary block" style="margin-top:8px" data-act="addHere">이 화와 연결해서 추가</button>`, {
+    find: () => window.open('https://www.youtube.com/results?search_query=' + encodeURIComponent('friends ' + ep.title), '_blank'),
+    addHere: async () => { const c = await addYtClip($('#epYtUrl').value, ep.id); if (c) { closeSheet(); go('#/yt/' + c.id); } },
+  });
 }
 
 async function viewYtClip(cid, segArg) {
@@ -1461,6 +1486,10 @@ async function viewYtClip(cid, segArg) {
   const s0 = await db.settings();
   const header = () => setHeader(clip.title || '유튜브 따라 말하기', { back: true, right: koBtnHtml(s0.showKo !== false) });
   header();
+  let ep = clip.ep ? await db.get('episodes', clip.ep) : null;
+  let koArr = clip.ep ? ((await db.get('kv', 'ko:' + clip.ep)) || []) : [];
+  const st = { me: '', mode: 'listen', gap: true, hideMine: true, syncOpen: !clip.segs.length, syncRate: s0.syncRate || 0.5 };
+
   view.innerHTML = `
     <div class="yt-wrap"><div id="ytp"></div></div>
     <div id="ytErr"></div>
@@ -1472,18 +1501,25 @@ async function viewYtClip(cid, segArg) {
         <select id="spd" style="width:auto"><option value="0.5">0.5배</option><option value="0.75">0.75배</option><option value="1" selected>1배</option></select>
         <span class="small muted" id="tNow">0:00.0</span>
       </div>
-      <button class="btn block" style="margin-top:8px" data-act="mark" id="markBtn">📍 구간 시작 찍기</button>
-      <p class="small muted" style="margin:6px 0 0">대사가 시작될 때 <b>시작 찍기</b>, 끝날 때 <b>끝 찍기</b>를 누르면 구간이 생겨요. 조금 어긋나도 나중에 0.2초씩 고칠 수 있어요.</p>
     </div>
+    <div class="card" id="linkCard"></div>
     <div class="card">
-      <div class="row between"><h2 style="margin:0">구간 <span id="segN"></span></h2>
-        <button class="btn sm" data-act="playAll" id="allBtn">▶ 전체 따라하기</button></div>
-      <label class="small muted"><input type="checkbox" id="gap" checked> 구간마다 따라 말할 시간 주기</label>
+      <div class="row between"><h2 style="margin:0">🗣 연습 <span id="segN" class="small muted"></span></h2>
+        <button class="btn sm primary" data-act="playAll" id="allBtn">▶ 시작</button></div>
+      <div class="chips" id="chips" style="margin-top:8px"></div>
+      <select id="mode"><option value="listen">듣고 따라하기</option><option value="role">역할극 (고른 인물 = 나)</option></select>
+      <div class="row small muted" style="margin-top:6px">
+        <label><input type="checkbox" id="gap" checked> 따라 말할 시간 주기</label>
+        <label><input type="checkbox" id="hideMine" checked> 역할극에서 내 대사 가리기</label>
+      </div>
+      <div id="playMsg" class="center" style="margin-top:6px;font-weight:600"></div>
       <div id="segs"></div>
     </div>
     <div class="center"><button class="btn sm danger" data-act="delClip">이 영상 삭제</button></div>`;
 
   let player = null, ready = false, markStart = null, cur = null, allTok = 0, allPlaying = false, left = false;
+  let cursor = -1, openSync = null;
+  const undoStack = [];
   const tick = setInterval(() => { if (ready && $('#tNow')) $('#tNow').textContent = fmtT(player.getCurrentTime() || 0); }, 200);
   onLeave(() => { left = true; allTok++; stopSeg(false); ready = false; clearInterval(tick); try { player?.destroy(); } catch { /* already gone */ } });
 
@@ -1494,6 +1530,18 @@ async function viewYtClip(cid, segArg) {
     await db.put('kv', list, 'ytClips');
   }
   const rate = () => Number($('#spd')?.value || 1);
+  const segByIdx = i => clip.segs.find(g => g.idx === i);
+  const spokenAt = i => ep && ep.lines[i] && ep.lines[i][0] && clean(ep.lines[i][1]);
+  function nextSpoken(i) {
+    for (let j = i + 1; ep && j < ep.lines.length; j++) if (spokenAt(j)) return j;
+    return -1;
+  }
+  function initCursor() {
+    if (!ep) { cursor = -1; return; }
+    const done = clip.segs.filter(g => g.idx != null).map(g => g.idx);
+    cursor = done.length ? nextSpoken(Math.max(...done)) : nextSpoken(-1);
+  }
+  initCursor();
 
   // ---- segment playback ----
   function stopSeg(pause = true) {
@@ -1557,6 +1605,168 @@ async function viewYtClip(cid, segArg) {
   actions.fwd2 = () => { if (ready) player.seekTo(player.getCurrentTime() + 2, true); };
   $('#spd').onchange = () => { if (ready) player.setPlaybackRate(rate()); };
 
+  // ---- link to the script ----
+  function renderLink() {
+    const box = $('#linkCard');
+    if (!ep) {
+      box.innerHTML = `<h2>📜 대본과 연결하기</h2>
+        <p class="small muted">이 영상이 어느 화의 어느 장면인지 알려 주면, 대본의 대사를 영상 속 실제 목소리에 맞춰 연습할 수 있어요. 대사를 직접 적을 필요가 없어요.</p>
+        <button class="btn primary block" data-act="link">🔍 들리는 대사로 장면 찾기</button>
+        <details style="margin-top:10px"><summary class="small muted">대본 없이 직접 구간 찍기</summary>
+          <button class="btn block" style="margin-top:8px" data-act="mark" id="markBtn">📍 구간 시작 찍기</button>
+          <p class="small muted" style="margin:6px 0 0">대사가 시작될 때 <b>시작 찍기</b>, 끝날 때 <b>끝 찍기</b>를 눌러요.</p></details>`;
+      return;
+    }
+    const cl = ep.lines[cursor];
+    const clt = cl ? clean(cl[1]) : '';
+    box.innerHTML = `
+      <div class="row between"><b class="small">📜 ${esc(ep.id)}. ${esc(ep.title)}</b><button class="btn sm" data-act="link">바꾸기</button></div>
+      <button class="btn sm block" style="margin-top:8px" data-act="toggleSync">${st.syncOpen ? '🎯 대본 맞추기 닫기 ▲' : '🎯 대본 맞추기 열기 ▼'}</button>
+      ${st.syncOpen ? `
+      <p class="small muted" style="margin:8px 0">① 아래 대본에서 영상 속 첫 대사를 누르고 ② 🎯를 눌러 영상을 틀고 ③ <b>그 대사가 들리기 시작할 때마다 🎯</b>를 눌러요. 누를 때마다 다음 대사로 넘어가요. 장면이 끝나면 ⏹. PC에서는 <b>스페이스바</b>로도 🎯를 누를 수 있어요.</p>
+      <div class="row small" style="margin-bottom:8px"><span class="muted">맞출 때 영상 속도</span>
+        ${[0.5, 0.75, 1].map(r => `<span class="chip${st.syncRate === r ? ' on' : ''}" data-act="syncSpeed" data-r="${r}">${r === 1 ? '보통' : r + '배'}${r === 0.5 ? ' (추천)' : ''}</span>`).join('')}</div>
+      <div class="row">
+        <button class="btn primary grow sync-btn" data-act="syncTap">🎯 ${cl ? `<span><b>${esc(cl[0])}</b> ${esc(clt.slice(0, 40))}${clt.length > 40 ? '…' : ''}</span>` : '대본에서 대사를 골라 주세요'}</button>
+        <button class="btn" data-act="syncEnd">⏹</button>
+        <button class="btn" data-act="syncUndo" ${undoStack.length ? '' : 'disabled'}>↩</button>
+      </div>
+      <div class="sync-box" id="syncBox">${ep.lines.map((l, i) => {
+        if (!l[0]) return `<div class="ln note">${esc(l[1])}</div>`;
+        const g = segByIdx(i);
+        return `<div class="ln${i === cursor ? ' cur' : ''}" data-act="pickLine" data-i="${i}"><span class="sp ${spClass(l[0])}">${esc(l[0])}</span><span class="tx">${fmtLine(l[1])}</span>${g ? ` <span class="badge good">⏱ ${fmtT(g.s)}</span>` : ''}</div>`;
+      }).join('')}</div>` : ''}`;
+    if (st.syncOpen) {
+      const sb = $('#syncBox');
+      const el = sb.querySelector(`[data-i="${cursor}"]`);
+      if (el) sb.scrollTop = el.offsetTop - sb.clientHeight / 3;
+    }
+  }
+  actions.toggleSync = () => { st.syncOpen = !st.syncOpen; renderLink(); };
+  actions.syncSpeed = el => {
+    st.syncRate = Number(el.dataset.r);
+    db.saveSettings({ syncRate: st.syncRate });
+    if (ready && player.getPlayerState() === 1) player.setPlaybackRate(st.syncRate);
+    renderLink();
+  };
+  // PC: space bar = 🎯 while the sync panel is open (not while typing)
+  const onKey = e => {
+    if (e.code !== 'Space' || !st.syncOpen || !ep || !$('#sheet').hidden) return;
+    if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(document.activeElement?.tagName || '')) document.activeElement.blur();
+    e.preventDefault();
+    actions.syncTap();
+  };
+  document.addEventListener('keydown', onKey);
+  onLeave(() => document.removeEventListener('keydown', onKey));
+  actions.pickLine = el => {
+    cursor = Number(el.dataset.i);
+    openSync = null;
+    const g = segByIdx(cursor);
+    if (g && ready && player.getPlayerState() !== 1) player.seekTo(Math.max(0, g.s - 1), true);
+    renderLink();
+  };
+  actions.syncTap = async () => {
+    if (!ready) { toast('영상이 아직 준비 중이에요'); return; }
+    if (!spokenAt(cursor)) { toast('대본에서 시작할 대사를 먼저 눌러 주세요'); return; }
+    if (player.getPlayerState() !== 1) {
+      player.setPlaybackRate(st.syncRate); player.playVideo();
+      toast(`영상을 ${st.syncRate === 1 ? '' : st.syncRate + '배로 '}틀었어요. 그 대사가 들리기 시작할 때 🎯를 누르세요`);
+      return;
+    }
+    if (player.getPlaybackRate() !== st.syncRate) player.setPlaybackRate(st.syncRate);
+    // people tap ~0.3 s after hearing the line start; at slow speed that is less video time
+    const t = Math.max(0, player.getCurrentTime() - 0.3 * player.getPlaybackRate());
+    const step = { prevOpen: openSync, prevOpenE: openSync?.e, cursor };
+    if (openSync) openSync.e = +Math.min(Math.max(openSync.s + 0.4, t + 0.05), openSync.s + 15).toFixed(2);
+    const [sp, raw] = ep.lines[cursor];
+    const text = clean(raw);
+    step.replaced = segByIdx(cursor) || null;
+    if (step.replaced) clip.segs = clip.segs.filter(g => g !== step.replaced);
+    const seg = { id: uid(), s: +t.toFixed(2), e: +(t + Math.max(1.5, words(text).length * 0.4)).toFixed(2), idx: cursor, sp, text, ko: koArr[cursor] || '' };
+    step.seg = seg;
+    undoStack.push(step);
+    clip.segs.push(seg);
+    clip.segs.sort((a, b) => a.s - b.s);
+    openSync = seg;
+    cursor = nextSpoken(cursor);
+    renderLink(); renderSegs(); renderChips();
+    await saveClip();
+  };
+  actions.syncEnd = async () => {
+    if (ready) player.pauseVideo();
+    if (!openSync) return;
+    if (ready) openSync.e = +Math.max(openSync.s + 0.4, player.getCurrentTime() + 0.1).toFixed(2);
+    openSync = null;
+    renderSegs();
+    await saveClip();
+    toast('맞추기를 멈췄어요. 아래 🗣 연습에서 연습해 보세요');
+  };
+  actions.syncUndo = async () => {
+    const step = undoStack.pop();
+    if (!step) return;
+    clip.segs = clip.segs.filter(g => g !== step.seg);
+    if (step.replaced) clip.segs.push(step.replaced);
+    clip.segs.sort((a, b) => a.s - b.s);
+    if (step.prevOpen) step.prevOpen.e = step.prevOpenE;
+    openSync = step.prevOpen;
+    cursor = step.cursor;
+    if (ready) player.seekTo(Math.max(0, (step.prevOpen ? step.prevOpen.s : step.seg.s) - 0.5), true);
+    renderLink(); renderSegs(); renderChips();
+    await saveClip();
+  };
+
+  actions.link = async () => {
+    const idx = await db.episodeIndex();
+    if (!idx.length) { toast('먼저 설정에서 프렌즈 대본을 불러와 주세요'); return; }
+    openSheet(`
+      <h3 style="margin-top:0">📜 어느 장면인가요?</h3>
+      <p class="small muted">영상에서 들리는 대사 한 구절을 영어로 적어 주세요. 대본에서 찾아 드려요.</p>
+      <input type="search" id="lq" placeholder="예: there's nothing to tell" autocomplete="off">
+      <div id="lres" style="margin-top:8px"></div>
+      <details style="margin-top:10px"><summary class="small muted">에피소드 직접 고르기</summary>
+        <select id="lep" style="margin-top:8px"><option value="">고르세요</option>${idx.map(e => `<option value="${e.id}">${esc(e.id)}. ${esc(e.title)}</option>`).join('')}</select></details>`, {
+      pick: el => linkTo(el.dataset.ep, Number(el.dataset.i)),
+    });
+    let timer;
+    $('#lq').oninput = () => {
+      clearTimeout(timer);
+      timer = setTimeout(async () => {
+        const q = normText($('#lq')?.value || '');
+        const res = $('#lres');
+        if (!res) return;
+        if (q.length < 3) { res.innerHTML = ''; return; }
+        const out = [];
+        outer: for (const e of await db.allEpisodes()) {
+          for (let i = 0; i < e.lines.length; i++) {
+            const [sp, t] = e.lines[i];
+            if (sp && normText(t).includes(q)) { out.push({ e, i, sp, t }); if (out.length >= 30) break outer; }
+          }
+        }
+        res.innerHTML = out.length ? `<div class="list">${out.map(r => `
+          <a href="#" data-act="pick" data-ep="${r.e.id}" data-i="${r.i}"><div><div class="small muted">${esc(r.e.id)}. ${esc(r.e.title)} · <span class="${spClass(r.sp)}">${esc(r.sp)}</span></div>${esc(r.t)}</div></a>`).join('')}</div>`
+          : '<div class="empty small">못 찾았어요. 다른 구절로 적어 보세요.</div>';
+      }, 300);
+    };
+    $('#lep').onchange = e => { if (e.target.value) linkTo(e.target.value, -1); };
+    $('#lq').focus();
+  };
+  async function linkTo(epId, i) {
+    if (clip.ep && clip.ep !== epId && clip.segs.some(g => g.idx != null)) {
+      if (!confirm('다른 화로 바꾸면 대본에 맞춘 구간이 지워져요. 바꿀까요?')) return;
+      clip.segs = clip.segs.filter(g => g.idx == null);
+    }
+    clip.ep = epId;
+    ep = await db.get('episodes', epId);
+    koArr = (await db.get('kv', 'ko:' + epId)) || [];
+    cursor = i >= 0 ? i : nextSpoken(-1);
+    st.syncOpen = true; openSync = null; undoStack.length = 0;
+    await saveClip();
+    closeSheet();
+    renderLink(); renderSegs(); renderChips();
+    toast('연결했어요. 영상을 틀고 그 대사가 들리기 시작할 때 🎯를 누르세요', 4000);
+  }
+
+  // ---- manual marking (no script) ----
   actions.mark = async el => {
     if (!ready) { toast('영상이 아직 준비 중이에요'); return; }
     const t = player.getCurrentTime();
@@ -1580,55 +1790,99 @@ async function viewYtClip(cid, segArg) {
     openSeg(seg);
   };
 
-  function renderSegs() {
-    $('#segN').textContent = clip.segs.length ? `(${clip.segs.length})` : '';
-    $('#segs').innerHTML = clip.segs.length
-      ? `<div class="list" style="margin:8px 0 0">${clip.segs.map((g, k) => `
-        <a href="#" data-act="seg" data-k="${k}" id="seg-${g.id}"><div class="grow">
-          <div class="small muted">${fmtT(g.s)} – ${fmtT(g.e)}</div>
-          <div>${g.text ? esc(g.text) : '<span class="muted">(대사를 아직 안 적었어요)</span>'}</div>
-          ${g.ko ? `<span class="ko">${esc(g.ko)}</span>` : ''}</div></a>`).join('')}</div>`
-      : '<div class="empty small">아직 구간이 없어요. 영상을 재생하다가 📍 버튼으로 대사 구간을 찍어 보세요.</div>';
+  // ---- practice ----
+  function renderChips() {
+    const sps = [...new Set(clip.segs.map(g => g.sp).filter(Boolean))].sort((a, b) => (MAIN.includes(b) ? 1 : 0) - (MAIN.includes(a) ? 1 : 0));
+    if (st.me && !sps.includes(st.me)) st.me = '';
+    $('#chips').innerHTML = sps.length ? `<span class="chip${st.me ? '' : ' on'}" data-act="who" data-sp="">전체</span>${sps.map(s => `<span class="chip${st.me === s ? ' on' : ''}" data-act="who" data-sp="${esc(s)}">${esc(s)}</span>`).join('')}` : '';
   }
-  renderSegs();
+  function renderSegs() {
+    $('#segN').textContent = clip.segs.length ? `(구간 ${clip.segs.length}개)` : '';
+    $('#segs').innerHTML = clip.segs.length
+      ? `<div class="list" style="margin:8px 0 0">${clip.segs.map((g, k) => {
+        const mine = st.mode === 'role' && st.hideMine && st.me && g.sp === st.me;
+        const dim = st.mode === 'listen' && st.me && g.sp !== st.me;
+        return `<a href="#" data-act="seg" data-k="${k}" id="seg-${g.id}" class="${mine ? 'seg-mine' : ''}${dim ? ' dim' : ''}"><div class="grow">
+          <div class="small muted">${fmtT(g.s)}${g.sp ? ` · <span class="${spClass(g.sp)}"><b>${esc(g.sp)}</b></span>` : ''}</div>
+          <div class="tx">${g.text ? esc(g.text) : '<span class="muted">(대사를 아직 안 적었어요)</span>'}</div>
+          ${g.ko ? `<span class="ko">${esc(g.ko)}</span>` : ''}</div></a>`;
+      }).join('')}</div>`
+      : `<div class="empty small">${ep ? '아직 맞춘 대사가 없어요. 위의 🎯 대본 맞추기로 시작해 보세요.' : '아직 구간이 없어요. 먼저 위에서 대본과 연결해 보세요.'}</div>`;
+  }
+  renderLink(); renderChips(); renderSegs();
   actions.seg = el => openSeg(clip.segs[Number(el.dataset.k)]);
+  actions.who = el => { st.me = el.dataset.sp; renderChips(); renderSegs(); };
+  $('#mode').onchange = e => { st.mode = e.target.value; if (st.mode === 'role' && !st.me) toast('역할극은 위에서 내가 맡을 인물을 골라 주세요'); renderSegs(); };
+  $('#gap').onchange = e => { st.gap = e.target.checked; };
+  $('#hideMine').onchange = e => { st.hideMine = e.target.checked; renderSegs(); };
 
+  const playMsg = t => { const m = $('#playMsg'); if (m) m.textContent = t; };
+  function markSeg(g) {
+    $$('#segs a').forEach(a => a.classList.toggle('cur-seg', !!g && a.id === 'seg-' + g.id));
+    if (g) $('#seg-' + g.id)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+  function stopAll(pause = true) {
+    allTok++; allPlaying = false;
+    stopSeg(pause);
+    const b = $('#allBtn'); if (b) b.textContent = '▶ 시작';
+    markSeg(null); playMsg('');
+  }
   actions.playAll = async el => {
-    if (allPlaying) { allTok++; allPlaying = false; stopSeg(); el.textContent = '▶ 전체 따라하기'; return; }
-    if (!clip.segs.length) { toast('먼저 구간을 찍어 주세요'); return; }
+    if (allPlaying) { stopAll(); return; }
+    if (!clip.segs.length) { toast('먼저 대사를 맞추거나 구간을 찍어 주세요'); return; }
+    if (st.mode === 'role' && !st.me) { toast('역할극은 위에서 내가 맡을 인물을 먼저 골라 주세요'); return; }
     const my = ++allTok;
     allPlaying = true;
     el.textContent = '⏸ 멈춤';
     db.logActivity('shadow');
-    for (const g of clip.segs) {
-      $$('#segs a').forEach(a => a.classList.toggle('cur-seg', a.id === 'seg-' + g.id));
+    const list = clip.segs.filter(g => st.mode === 'role' || !st.me || g.sp === st.me);
+    for (const g of list) {
+      if (my !== allTok) break;
+      markSeg(g);
+      if (st.mode === 'role' && g.sp === st.me) {
+        playMsg('🎙 내 차례! 말해 보세요');
+        await sleep(Math.min(15000, (g.e - g.s) * 1000 * 1.3 + 1500));
+        if (my !== allTok) break;
+        const row = $('#seg-' + g.id);
+        row?.classList.remove('seg-mine');
+        playMsg('✅ 원래 대사');
+        const ok = await playSeg(g);
+        if (st.hideMine) row?.classList.add('seg-mine');
+        if (!ok || my !== allTok) break;
+        playMsg('');
+        await sleep(300);
+        continue;
+      }
+      playMsg('');
       const ok = await playSeg(g);
       if (!ok || my !== allTok) break;
-      await sleep($('#gap')?.checked ? Math.min(15000, segDurMs(g) * 1.2 + 700) : 300);
-      if (my !== allTok) break;
+      if (st.mode === 'listen' && st.gap) { playMsg('🗣 따라 말해 보세요'); await sleep(Math.min(15000, segDurMs(g) * 1.2 + 700)); }
+      else await sleep(250);
     }
-    if (my === allTok) { allPlaying = false; el.textContent = '▶ 전체 따라하기'; $$('#segs a').forEach(a => a.classList.remove('cur-seg')); }
+    if (my === allTok) stopAll(false);
   };
 
   actions.delClip = async () => {
-    if (!confirm('이 영상과 찍어 둔 구간을 모두 지울까요? (문장장에 저장한 문장은 남아요)')) return;
+    if (!confirm('이 영상과 맞춘 구간을 모두 지울까요? (문장장에 저장한 문장은 남아요)')) return;
     await db.put('kv', (await ytClips()).filter(c => c.id !== clip.id), 'ytClips');
     go('#/yt');
   };
 
   // ---- one segment: listen, loop, shadow, edit ----
   function openSeg(seg) {
-    allTok++; allPlaying = false;
-    const ab = $('#allBtn'); if (ab) ab.textContent = '▶ 전체 따라하기';
+    if (allPlaying) stopAll();
     const rec = new Recorder();
     let loopTok = 0, stopEarly = null;
-    const cardKey = `yt:${clip.id}:${seg.id}`;
+    const cardKey = seg.idx != null && clip.ep ? `${clip.ep}:${seg.idx}` : `yt:${clip.id}:${seg.id}`;
+    const ytRef = { clip: clip.id, seg: seg.id };
     sheetCleanup = () => { loopTok++; stopEarly?.(); rec.stop(); stopSeg(); };
+
     const render = async () => {
       const k = clip.segs.indexOf(seg);
-      const saved = !!(await db.get('saved', cardKey));
+      const card = await db.get('saved', cardKey);
+      if (card && (!card.yt || card.yt.seg !== seg.id)) { card.yt = ytRef; await db.put('saved', card); }
       openSheet(`
-        <div class="row between small muted"><span id="segRange">${fmtT(seg.s)} – ${fmtT(seg.e)}</span>
+        <div class="row between small muted"><span>${seg.sp ? `<span class="${spClass(seg.sp)}"><b>${esc(seg.sp)}</b></span> · ` : ''}<span id="segRange">${fmtT(seg.s)} – ${fmtT(seg.e)}</span></span>
           <span><button class="btn sm" data-act="prev" ${k <= 0 ? 'disabled' : ''}>‹ 이전</button> <button class="btn sm" data-act="next" ${k >= clip.segs.length - 1 ? 'disabled' : ''}>다음 ›</button></span></div>
         <div class="sheet-line">${seg.text ? esc(seg.text) : '<span class="muted small">아래에 대사를 적어 두면 문장장에 저장할 수 있어요</span>'}</div>
         ${seg.ko ? `<div class="ko" style="margin:-6px 0 12px">${esc(seg.ko)}</div>` : ''}
@@ -1641,16 +1895,20 @@ async function viewYtClip(cid, segArg) {
           <button class="btn" data-act="cmp" id="cmpBtn" disabled><b>🔄</b>원본↔내 녹음</button>
         </div>
         <div id="shMsg" class="small muted center" style="margin-top:6px"></div>
-        <h3>✏️ 대사 · 구간 고치기</h3>
-        <label class="field"><span>영어 대사</span><textarea id="segText" style="min-height:64px" placeholder="들리는 대사를 적어 보세요 (받아쓰기 연습도 돼요)">${esc(seg.text || '')}</textarea></label>
-        <label class="field"><span>한글 뜻${canTranslate ? ' (비워 두면 저장할 때 자동 번역)' : ''}</span><input type="text" id="segKo" value="${esc(seg.ko || '')}"></label>
-        <div class="row small"><span class="grow">시작 <b id="sT">${fmtT(seg.s)}</b></span><button class="btn sm" data-act="sMinus">−0.2초</button><button class="btn sm" data-act="sPlus">+0.2초</button></div>
-        <div class="row small" style="margin-top:6px"><span class="grow">끝 <b id="eT">${fmtT(seg.e)}</b></span><button class="btn sm" data-act="eMinus">−0.2초</button><button class="btn sm" data-act="ePlus">+0.2초</button></div>
-        <div class="row" style="margin-top:12px">
-          <button class="btn primary grow" data-act="saveSeg">저장</button>
-          <button class="btn grow" data-act="card">${saved ? '★ 저장됨' : '☆ 문장장'}</button>
-          <button class="btn danger" data-act="delSeg">🗑</button>
-        </div>`, acts);
+        <div class="row" style="margin-top:10px">
+          <button class="btn soft grow" data-act="card">${card ? '★ 문장장에 있음' : '☆ 문장장에 저장'}</button>
+          ${seg.idx != null ? `<a class="btn soft grow" href="#/ep/${clip.ep}/${seg.idx}">📺 대본에서 보기</a>` : ''}
+        </div>
+        <details style="margin-top:12px"${seg.text ? '' : ' open'}><summary class="small muted">✏️ 대사 · 시간 고치기</summary>
+          <label class="field" style="margin-top:8px"><span>영어 대사</span><textarea id="segText" style="min-height:64px" placeholder="들리는 대사를 적어 보세요 (받아쓰기 연습도 돼요)">${esc(seg.text || '')}</textarea></label>
+          <label class="field"><span>한글 뜻${canTranslate ? ' (비워 두면 저장할 때 자동 번역)' : ''}</span><input type="text" id="segKo" value="${esc(seg.ko || '')}"></label>
+          <div class="row small"><span class="grow">시작 <b id="sT">${fmtT(seg.s)}</b></span><button class="btn sm" data-act="sMinus">−0.2초</button><button class="btn sm" data-act="sPlus">+0.2초</button></div>
+          <div class="row small" style="margin-top:6px"><span class="grow">끝 <b id="eT">${fmtT(seg.e)}</b></span><button class="btn sm" data-act="eMinus">−0.2초</button><button class="btn sm" data-act="ePlus">+0.2초</button></div>
+          <div class="row" style="margin-top:12px">
+            <button class="btn primary grow" data-act="saveSeg">저장</button>
+            <button class="btn danger" data-act="delSeg">🗑 구간 지우기</button>
+          </div>
+        </details>`, acts);
     };
     const msg = t => { const m = $('#shMsg'); if (m) m.textContent = t; };
     const playMine = () => new Promise(resolve => {
@@ -1661,13 +1919,13 @@ async function viewYtClip(cid, segArg) {
     const stopLoop = () => { loopTok++; const b = $('#loopBtn'); if (b) b.innerHTML = '<b>🔁</b>반복'; };
     const adjust = async (field, d) => {
       seg[field] = Math.max(0, +(seg[field] + d).toFixed(2));
-      if (seg.e <= seg.s + 0.3) seg[field] -= d;
+      if (seg.e <= seg.s + 0.3) seg[field] = +(seg[field] - d).toFixed(2);
       $('#sT').textContent = fmtT(seg.s); $('#eT').textContent = fmtT(seg.e); $('#segRange').textContent = `${fmtT(seg.s)} – ${fmtT(seg.e)}`;
       clip.segs.sort((a, b) => a.s - b.s);
       await saveClip();
       renderSegs();
       stopLoop();
-      // preview: the start of the clip after moving the start, the last 1.5 s after moving the end
+      // preview: the start after moving the start, the last 1.5 s after moving the end
       playSeg(field === 's' ? { s: seg.s, e: Math.min(seg.e, seg.s + 1.5) } : { s: Math.max(seg.s, seg.e - 1.5), e: seg.e });
     };
     const acts = {
@@ -1728,21 +1986,23 @@ async function viewYtClip(cid, segArg) {
       card: async () => {
         const card = await db.get('saved', cardKey);
         if (card) { await db.del('saved', cardKey); toast('문장장에서 뺐어요'); render(); return; }
-        const text = $('#segText').value.trim();
-        if (!text) { toast('먼저 영어 대사를 적어 주세요'); $('#segText').focus(); return; }
+        const text = ($('#segText')?.value || seg.text || '').trim();
+        if (!text) { toast('먼저 영어 대사를 적어 주세요'); $('#segText')?.focus(); return; }
         seg.text = text;
-        seg.ko = $('#segKo').value.trim() || seg.ko || (canTranslate ? await translateText(text).catch(() => '') : '');
+        if (!seg.ko) seg.ko = ($('#segKo')?.value || '').trim() || (canTranslate ? await translateText(text).catch(() => '') : '');
         await saveClip();
         renderSegs();
-        await db.put('saved', newCard({ id: cardKey, en: seg.text, ko: seg.ko, speaker: '', yt: { clip: clip.id, seg: seg.id } }));
+        const extra = seg.idx != null ? { ep: clip.ep, idx: seg.idx } : {};
+        await db.put('saved', newCard({ id: cardKey, en: seg.text, ko: seg.ko, speaker: seg.sp || '', ...extra, yt: ytRef }));
         toast('문장장에 저장했어요');
         render();
       },
       delSeg: async () => {
         if (!confirm('이 구간을 지울까요?')) return;
         clip.segs = clip.segs.filter(x => x !== seg);
+        if (openSync === seg) openSync = null;
         await saveClip();
-        renderSegs();
+        renderSegs(); renderChips(); renderLink();
         closeSheet();
       },
     };
