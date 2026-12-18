@@ -1887,7 +1887,8 @@ async function viewYtClip(cid, segArg) {
     if (!ep) {
       box.innerHTML = `<h2>📜 대본과 연결하기</h2>
         <p class="small muted">이 영상이 어느 화의 어느 장면인지 알려 주면, 대본의 대사를 영상 속 실제 목소리에 맞춰 연습할 수 있어요. 대사를 직접 적을 필요가 없어요.</p>
-        <button class="btn primary block" data-act="paste">📋 유튜브 스크립트 붙여 넣기 (추천)</button>
+        <button class="btn primary block" data-act="quickPaste">📋 복사한 스크립트 바로 불러오기 (추천)</button>
+        <button class="btn sm block" style="margin-top:6px" data-act="paste">❔ 스크립트 복사하는 법 · 직접 붙여 넣기</button>
         <button class="btn block" style="margin-top:8px" data-act="link">🔍 들리는 대사로 장면 찾기</button>
         <details style="margin-top:10px"><summary class="small muted">대본 없이 직접 구간 찍기</summary>
           <button class="btn block" style="margin-top:8px" data-act="mark" id="markBtn">📍 구간 시작 찍기</button>
@@ -1898,7 +1899,7 @@ async function viewYtClip(cid, segArg) {
     const clt = cl ? clean(cl[1]) : '';
     box.innerHTML = `
       <div class="row between"><b class="small">📜 ${esc(ep.id)}. ${esc(ep.title)}</b><button class="btn sm" data-act="link">바꾸기</button></div>
-      <button class="btn sm block soft" style="margin-top:8px" data-act="paste">📋 유튜브 스크립트 붙여 넣기 → 대사·시간 자동</button>
+      <div class="row" style="margin-top:8px"><button class="btn sm primary grow" data-act="quickPaste">📋 복사한 스크립트 바로 불러오기</button><button class="btn sm" data-act="paste">❔ 방법</button></div>
       <button class="btn sm block" style="margin-top:8px" data-act="toggleSync">${st.syncOpen ? '🎯 대본 맞추기 닫기 ▲' : '🎯 대본 맞추기 열기 ▼'}</button>
       ${st.syncOpen ? `
       <p class="small muted" style="margin:8px 0">① 아래 대본에서 영상 속 첫 대사를 누르고 ② 🎯를 눌러 영상을 틀고 ③ <b>그 대사가 들리기 시작할 때마다 🎯</b>를 눌러요. 누를 때마다 다음 대사로 넘어가요. 장면이 끝나면 ⏹. PC에서는 <b>스페이스바</b>로도 🎯를 누를 수 있어요.</p>
@@ -2044,6 +2045,47 @@ async function viewYtClip(cid, segArg) {
     toast('연결했어요. 영상을 틀고 그 대사가 들리기 시작할 때 🎯를 누르세요', 4000);
   }
 
+  async function importTranscript(items, offset = 0, replace = true) {
+    try {
+      if (!ep) {
+        const g = await guessEpisode(items);
+        if (g) {
+          clip.ep = g.id; ep = g; koArr = (await db.get('kv', 'ko:' + g.id)) || [];
+          toast(`${g.id}화 "${g.title}"로 보여서 연결했어요`, 3500);
+        }
+      }
+      const segs = alignTranscript(items, ep, offset);
+      if (canTranslate) {
+        for (const g of segs) { g.ko = await translateText(g.text); if (left) return; }
+      } else for (const g of segs) if (g.idx != null) g.ko = koArr[g.idx] || '';
+      clip.segs = [...(replace ? [] : clip.segs), ...segs].sort((a, b) => a.s - b.s);
+      openSync = null; undoStack.length = 0; st.syncOpen = false;
+      initCursor();
+      await saveClip();
+      closeSheet();
+      renderLink(); renderSegs(); renderChips();
+      const matched = segs.filter(g => g.idx != null).length;
+      toast(`대사 ${segs.length}개를 불러왔어요${ep ? ` (대본과 맞춘 것 ${matched}개)` : ''}`, 4000);
+    } catch (e) { toast('불러오지 못했어요: ' + e.message, 4000); console.error(e); }
+  }
+  actions.quickPaste = async el => {
+    if (allPlaying) stopAll();
+    let text = '';
+    try { text = await navigator.clipboard.readText(); }
+    catch { toast('복사한 내용을 읽지 못했어요. 붙여 넣기 허용을 눌러 주세요. 안 되면 직접 붙여 넣어 주세요', 4500); actions.paste(); return; }
+    const items = parseTranscript(text);
+    if (!items.length) {
+      toast(text.trim() ? '복사한 내용에 시간(0:03 같은)이 붙은 스크립트가 없어요. 방법을 확인해 주세요' : '복사한 내용이 없어요. 유튜브에서 스크립트를 먼저 복사해 주세요', 4500);
+      actions.paste();
+      if (text.trim() && $('#trText')) { $('#trText').value = text; $('#trText').oninput(); }
+      return;
+    }
+    if (clip.segs.length && !confirm(`대사 ${items.length}줄을 찾았어요. 지금 있는 구간 ${clip.segs.length}개를 지우고 바꿀까요?`)) return;
+    busy(el, true, '맞추는 중…');
+    await importTranscript(items);
+    busy(el, false);
+  };
+
   // ---- paste the video's own transcript ----
   actions.paste = () => {
     if (allPlaying) stopAll();
@@ -2067,28 +2109,7 @@ async function viewYtClip(cid, segArg) {
         const items = parseTranscript($('#trText').value);
         if (!items.length) { toast('시간(0:03 같은)이 붙은 스크립트를 못 찾았어요. 스크립트 칸을 통째로 복사해 주세요', 4000); return; }
         busy(el, true, '맞추는 중…');
-        try {
-          if (!ep) {
-            const g = await guessEpisode(items);
-            if (g) {
-              clip.ep = g.id; ep = g; koArr = (await db.get('kv', 'ko:' + g.id)) || [];
-              toast(`${g.id}화 "${g.title}"로 보여서 연결했어요`, 3500);
-            }
-          }
-          const segs = alignTranscript(items, ep, Number($('#trOff').value));
-          if (canTranslate) {
-            for (const g of segs) { g.ko = await translateText(g.text); if (left) return; }
-          } else for (const g of segs) if (g.idx != null) g.ko = koArr[g.idx] || '';
-          const keep = $('#trReplace') && !$('#trReplace').checked ? clip.segs : [];
-          clip.segs = [...keep, ...segs].sort((a, b) => a.s - b.s);
-          openSync = null; undoStack.length = 0; st.syncOpen = false;
-          initCursor();
-          await saveClip();
-          closeSheet();
-          renderLink(); renderSegs(); renderChips();
-          const matched = segs.filter(g => g.idx != null).length;
-          toast(`대사 ${segs.length}개를 불러왔어요${ep ? ` (대본과 맞춘 것 ${matched}개)` : ''}`, 4000);
-        } catch (e) { toast('불러오지 못했어요: ' + e.message, 4000); console.error(e); }
+        await importTranscript(items, Number($('#trOff').value), !($('#trReplace') && !$('#trReplace').checked));
         busy(el, false);
       },
     });
