@@ -44,6 +44,18 @@ function busy(btn, on, label) {
   else { btn.innerHTML = btn.dataset.label || btn.innerHTML; btn.disabled = false; }
 }
 function aiErr(e) { toast(e instanceof ai.AIError ? e.message : ('오류: ' + (e.message || e)), 4000); console.error(e); }
+/** Scroll el into the part of the screen not covered by a sticky box (video, controls) or the bottom tabs. */
+function scrollToVisible(el, cover) {
+  if (!el) return;
+  const top = Math.max(0, cover ? cover.getBoundingClientRect().bottom : 0);
+  const tabs = $('#tabs');
+  const bottom = tabs && !tabs.hidden ? tabs.getBoundingClientRect().top : window.innerHeight;
+  const r = el.getBoundingClientRect();
+  const room = Math.max(0, bottom - top - r.height);
+  const want = top + Math.min(room / 3, 80); // a little below the sticky box
+  if (r.top >= top && r.bottom <= bottom && Math.abs(r.top - want) < room) return; // already fully visible
+  window.scrollBy({ top: r.top - want, behavior: 'smooth' });
+}
 function fmtSec(s) { return `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`; }
 
 // action registry: elements with data-act="name" call actions[name](el, event)
@@ -235,7 +247,8 @@ async function viewEpisode(id, lineArg) {
   let vidShow = s0.epVideoShow !== false;
   const savedKeys = new Set((await db.allKeys('saved')).filter(k => String(k).startsWith(id + ':')));
   const speakers = MAIN.filter(m => ep.lines.some(l => l[0] === m));
-  const st = { filter: '', selected: lineArg ? Number(lineArg) : -1, playing: false, token: 0, gap: true, hideMine: true, mode: 'listen' };
+  const st = { filter: '', selected: lineArg ? Number(lineArg) : -1, playing: false, token: 0, gap: true, hideMine: true, mode: 'listen',
+    view: vidClip && !lineArg ? (s0.epView || 'focus') : 'full' };
 
   view.innerHTML = `
     <div class="player">
@@ -244,8 +257,12 @@ async function viewEpisode(id, lineArg) {
           <button class="btn sm" data-act="vidToggle" id="vidTog">${vidShow ? '영상 숨기기 ▲' : '영상 보기 ▼'}</button>
           <a class="btn sm" id="vidGo" href="#/yt/${vidClip.id}">연습 화면</a></div>
         <div class="yt-wrap ep-vid" id="vidWrap"${vidShow ? '' : ' hidden'}><div id="ytp"></div></div>
-        <div id="ytErr"></div>`
+        <div id="ytErr"></div>
+        <div class="seg-tabs" id="viewTabs">
+          <button class="btn sm" data-act="epView" data-v="focus">🎯 현재 대사</button>
+          <button class="btn sm" data-act="epView" data-v="full">📜 전체 대본</button></div>`
       : `<button class="btn soft block small" data-act="ytSearch" style="margin-bottom:8px">🎬 이 화 유튜브 영상 연결하기</button>`}
+      <div id="ctrlBox">
       <div class="chips" id="chips">
         <span class="chip on" data-act="filter" data-sp="">전체</span>
         ${speakers.map(s => `<span class="chip" data-act="filter" data-sp="${s}">${s}</span>`).join('')}
@@ -261,7 +278,9 @@ async function viewEpisode(id, lineArg) {
         <label><input type="checkbox" id="gap" checked> 따라할 시간 주기</label>
         <label><input type="checkbox" id="hideMine" checked> 역할극에서 내 대사 가리기</label>
       </div>
+      </div>
     </div>
+    <div id="focus" class="focus"></div>
     ${koDone(ko, ep.lines.length) ? '' : `<div class="card small kobar" id="koBar">${canTranslate
       ? `<div class="row between"><span id="koMsg">${ko.length ? '한글 해석이 일부만 있어요.' : '이 화는 아직 한글 해석이 없어요.'}</span>
          <button class="btn sm primary" data-act="makeKo" id="makeKoBtn">${ko.length ? '이어서 만들기' : '한글 해석 만들기'}</button></div>`
@@ -287,7 +306,7 @@ async function viewEpisode(id, lineArg) {
     lineEls.forEach(el => el.classList.remove('cur'));
     if (i >= 0 && elAt(i)) {
       elAt(i).classList.add('cur');
-      elAt(i).scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scrollToVisible(elAt(i), $('.player'));
     }
   }
 
@@ -356,22 +375,96 @@ async function viewEpisode(id, lineArg) {
       if (st.playing) stopPlay();
       vidStopSeg();
       vp.setPlaybackRate(r); vp.seekTo(seg.s, true); vp.playVideo();
+      const k = vidClip.segs.indexOf(seg);
+      if (k >= 0 && k !== focusK) { focusK = k; renderFocus(); }
       const t0 = Date.now();
       vSegTimer = setInterval(() => {
         const t = vp.getCurrentTime();
-        if (t >= seg.e || Date.now() - t0 > 30000) { vidStopSeg(); vp.pauseVideo(); }
+        if (t >= seg.e || Date.now() - t0 > 30000) { vidStopSeg(); vp.pauseVideo(); lastT = vp.getCurrentTime(); }
       }, 40);
     },
     stop() { vidStopSeg(); if (vReady && vp.getPlayerState() === 1) vp.pauseVideo(); },
   };
-  // while the video plays, highlight the matching script line
+  // ---- 🎯 current line view: big, readable line that follows the video ----
+  let focusK = -1;
+  const segLine = g => {
+    if (!g) return null;
+    const sc = g.idx != null ? clean(ep.lines[g.idx][1]) : '';
+    const main = g.text || sc;
+    return { sp: g.sp || (g.idx != null ? ep.lines[g.idx][0] : ''), main, sc: sc && normText(sc) !== normText(main) ? sc : '',
+      ko: g.ko || (g.idx != null ? ko[g.idx] || '' : '') };
+  };
+  function renderFocus() {
+    const box = $('#focus');
+    if (!box || st.view !== 'focus') return;
+    const segs = vidClip?.segs || [];
+    if (!segs.length) {
+      box.innerHTML = `<div class="empty small">아직 영상과 맞춘 대사가 없어요.<br><a class="btn sm primary" style="margin-top:10px" href="#/yt/${vidClip.id}">연습 화면 → 📋 스크립트 붙여 넣기</a></div>`;
+      return;
+    }
+    const k = Math.max(0, focusK);
+    const side = (g, cls) => { const L = segLine(g); return L ? `<div class="f-side ${cls}"><b class="${spClass(L.sp)}">${esc(L.sp)}</b> ${esc(L.main)}</div>` : '<div class="f-side"></div>'; };
+    const L = segLine(segs[k]);
+    box.innerHTML = `
+      ${side(segs[k - 1], 'prev')}
+      <div class="f-cur${focusK < 0 ? ' waiting' : ''}" data-act="focusTools">
+        ${L.sp ? `<div class="f-sp ${spClass(L.sp)}">${esc(L.sp)}</div>` : ''}
+        <div class="f-tx">${esc(L.main)}</div>
+        ${L.ko ? `<div class="f-ko">${esc(L.ko)}</div>` : ''}
+        ${L.sc ? `<div class="f-sc">📜 대본: ${esc(L.sc)}</div>` : ''}
+      </div>
+      ${side(segs[k + 1], 'next')}
+      <div class="row f-btns">
+        <button class="btn grow" data-act="fPrev" ${k <= 0 ? 'disabled' : ''}>⏮ 이전</button>
+        <button class="btn primary grow" data-act="fAgain">🔁 다시</button>
+        <button class="btn grow" data-act="fSlow">🐢 느리게</button>
+        <button class="btn grow" data-act="fNext" ${k >= segs.length - 1 ? 'disabled' : ''}>다음 ⏭</button>
+      </div>
+      <div class="small muted center">${k + 1} / ${segs.length} · 대사를 누르면 녹음·문장장 도구가 나와요</div>`;
+  }
+  function applyView() {
+    const focus = st.view === 'focus' && !!vidClip;
+    view.classList.toggle('focus-mode', focus);
+    $$('#viewTabs [data-act=epView]').forEach(b => b.classList.toggle('primary', b.dataset.v === (focus ? 'focus' : 'full')));
+    if (focus) renderFocus();
+    else if (lastFollow >= 0) setTimeout(() => mark(lastFollow), 50);
+  }
+  onLeave(() => view.classList.remove('focus-mode'));
+  actions.epView = el => {
+    st.view = el.dataset.v;
+    if (st.view === 'focus' && st.playing) stopPlay();
+    db.saveSettings({ epView: st.view });
+    applyView();
+  };
+  const focusSeg = () => vidClip?.segs[Math.max(0, focusK)];
+  actions.fAgain = () => { const g = focusSeg(); if (g) epVid.play(g); };
+  actions.fSlow = () => { const g = focusSeg(); if (g) epVid.play(g, 0.5); };
+  actions.fPrev = () => { const g = vidClip?.segs[Math.max(0, focusK) - 1]; if (g) { focusK--; renderFocus(); epVid.play(g); } };
+  actions.fNext = () => { const g = vidClip?.segs[Math.max(0, focusK) + 1]; if (g) { focusK = Math.max(0, focusK) + 1; renderFocus(); epVid.play(g); } };
+  actions.focusTools = () => {
+    const g = focusSeg();
+    if (!g) return;
+    if (g.idx == null) { go(`#/yt/${vidClip.id}/${g.id}`); return; }
+    epVid.stop();
+    openLineSheet(ep, g.idx, savedKeys, () => { lineEls.forEach((x, k) => x.classList.toggle('saved', savedKeys.has(`${id}:${k}`))); }, j => { st.selected = j; mark(j); });
+  };
+
+  // while the video plays, follow it (big current line, or highlight in the full script)
+  let lastT = -1;
   const follow = setInterval(() => {
-    if (!vReady || !vidClip || vp.getPlayerState() !== 1 || $('#sheet') && !$('#sheet').hidden) return;
+    if (!vReady || !vidClip || vSegTimer || $('#sheet') && !$('#sheet').hidden) return; // one line playing: stay on it
     const t = vp.getCurrentTime();
-    let g = null;
-    for (const x of vidClip.segs) { if (x.idx != null && x.s <= t + 0.05) g = x; }
-    if (g && g.idx !== lastFollow) { lastFollow = g.idx; mark(g.idx); }
-  }, 300);
+    if (Math.abs(t - lastT) < 0.05) return; // paused and not moved
+    lastT = t;
+    let k = -1;
+    vidClip.segs.forEach((x, j) => { if (x.s <= t + 0.05) k = j; });
+    if (k === focusK) return;
+    focusK = k;
+    const g = vidClip.segs[k];
+    if (st.view === 'focus') renderFocus();
+    else if (g && g.idx != null && g.idx !== lastFollow) { lastFollow = g.idx; mark(g.idx); }
+    if (g?.idx != null) lastFollow = g.idx;
+  }, 250);
   onLeave(() => { vLeft = true; clearInterval(follow); vidStopSeg(); epVid = null; try { vp?.destroy(); } catch { /* gone */ } });
   actions.vidToggle = async () => {
     vidShow = !vidShow;
@@ -384,7 +477,8 @@ async function viewEpisode(id, lineArg) {
     vidClip = epClips.find(c => c.id === e.target.value);
     $('#vidGo').href = '#/yt/' + vidClip.id;
     db.saveSettings({ epClip: { ...(s0.epClip || {}), [id]: vidClip.id } });
-    lastFollow = -1;
+    lastFollow = -1; focusK = -1; lastT = -1;
+    renderFocus();
     mountVid();
   };
   mountVid();
@@ -448,6 +542,7 @@ async function viewEpisode(id, lineArg) {
   }
 
   applyFilter();
+  applyView();
   if (st.selected >= 0) setTimeout(() => mark(st.selected), 50);
 }
 
@@ -2062,7 +2157,7 @@ async function viewYtClip(cid, segArg) {
   const playMsg = t => { const m = $('#playMsg'); if (m) m.textContent = t; };
   function markSeg(g) {
     $$('#segs a').forEach(a => a.classList.toggle('cur-seg', !!g && a.id === 'seg-' + g.id));
-    if (g) $('#seg-' + g.id)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (g) scrollToVisible($('#seg-' + g.id), $('.yt-wrap'));
   }
   function stopAll(pause = true) {
     allTok++; allPlaying = false;

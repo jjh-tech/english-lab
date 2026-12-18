@@ -216,3 +216,21 @@ body.hide-ko .ko, body.hide-ko .kobar { display: none; }
 .seg-mine .tx { filter: blur(6px); }
 .list a.dim { opacity: .4; }
 .ln.has-yt .sp::after { content: " 🎬"; }
+
+/* episode screen with a video: 🎯 current line view */
+.seg-tabs { display: flex; gap: 6px; margin: 2px 0 8px; }
+.seg-tabs .btn { flex: 1; }
+.focus { display: none; }
+.focus-mode .focus { display: block; }
+.focus-mode #ctrlBox, .focus-mode #script, .focus-mode #koBar { display: none; }
+.focus-mode .player { position: static; }
+.f-side { color: var(--muted); font-size: 15px; line-height: 1.45; padding: 6px 4px; min-height: 1.5em; opacity: .75; }
+.f-side b { font-weight: 600; }
+.f-cur { background: var(--card); border: 2px solid var(--accent); border-radius: var(--radius); padding: 16px 16px 14px; margin: 4px 0; cursor: pointer; }
+.f-cur.waiting { border-color: var(--line); }
+.f-sp { font-weight: 700; font-size: 15px; margin-bottom: 4px; }
+.f-tx { font-size: 23px; line-height: 1.45; font-weight: 600; }
+.f-ko { font-size: 16px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
+.hide-ko .f-ko { display: none; }
+.f-sc { font-size: 13px; color: var(--muted); margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 6px; }
+.f-btns { margin: 10px 0 6px; }
