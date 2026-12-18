@@ -229,13 +229,23 @@ async function viewEpisode(id, lineArg) {
   setHeader(`${ep.id}. ${ep.title.replace(/^The One /i, '… ')}`, { back: true,
     right: `${koBtnHtml(s0.showKo !== false)} <button class="btn sm" data-act="ytSearch" title="유튜브 영상">🎬</button>` });
   const ko = (await db.get('kv', 'ko:' + id)) || [];
-  const ytLines = new Set((await ytClips()).filter(c => c.ep === id).flatMap(c => c.segs.filter(g => g.idx != null).map(g => g.idx)));
+  const epClips = (await ytClips()).filter(c => c.ep === id);
+  const ytLines = new Set(epClips.flatMap(c => c.segs.filter(g => g.idx != null).map(g => g.idx)));
+  let vidClip = epClips.find(c => c.id === s0.epClip?.[id]) || epClips[0] || null;
+  let vidShow = s0.epVideoShow !== false;
   const savedKeys = new Set((await db.allKeys('saved')).filter(k => String(k).startsWith(id + ':')));
   const speakers = MAIN.filter(m => ep.lines.some(l => l[0] === m));
   const st = { filter: '', selected: lineArg ? Number(lineArg) : -1, playing: false, token: 0, gap: true, hideMine: true, mode: 'listen' };
 
   view.innerHTML = `
     <div class="player">
+      ${vidClip ? `<div class="row between small" style="margin-bottom:6px">
+          ${epClips.length > 1 ? `<select id="vidSel" style="width:auto;flex:1;padding:4px 8px">${epClips.map((c, k) => `<option value="${c.id}"${c === vidClip ? ' selected' : ''}>🎬 ${esc(c.title || '영상 ' + (k + 1))}</option>`).join('')}</select>` : `<span class="muted grow" style="overflow:hidden;white-space:nowrap;text-overflow:ellipsis">🎬 ${esc(vidClip.title || '연결한 영상')}</span>`}
+          <button class="btn sm" data-act="vidToggle" id="vidTog">${vidShow ? '영상 숨기기 ▲' : '영상 보기 ▼'}</button>
+          <a class="btn sm" id="vidGo" href="#/yt/${vidClip.id}">연습 화면</a></div>
+        <div class="yt-wrap ep-vid" id="vidWrap"${vidShow ? '' : ' hidden'}><div id="ytp"></div></div>
+        <div id="ytErr"></div>`
+      : `<button class="btn soft block small" data-act="ytSearch" style="margin-bottom:8px">🎬 이 화 유튜브 영상 연결하기</button>`}
       <div class="chips" id="chips">
         <span class="chip on" data-act="filter" data-sp="">전체</span>
         ${speakers.map(s => `<span class="chip" data-act="filter" data-sp="${s}">${s}</span>`).join('')}
@@ -314,6 +324,70 @@ async function viewEpisode(id, lineArg) {
   };
   actions.play = () => (st.playing ? stopPlay() : startPlay());
   actions.ytSearch = () => { if (st.playing) stopPlay(); ytEpisodeSheet(ep); };
+
+  // ---- the linked YouTube video, right on the script screen ----
+  let vp = null, vReady = false, vLeft = false, vSegTimer = null, lastFollow = -1;
+  const vidStopSeg = () => { if (vSegTimer) { clearInterval(vSegTimer); vSegTimer = null; } };
+  async function mountVid() {
+    vReady = false; vidStopSeg();
+    try { vp?.destroy(); } catch { /* gone */ }
+    vp = null;
+    if (!vidClip) return;
+    const box = $('#vidWrap'); if (!box) return;
+    box.innerHTML = '<div id="ytp"></div>';
+    try {
+      const YT = await loadYT();
+      if (vLeft || !$('#ytp')) return;
+      vp = new YT.Player('ytp', {
+        videoId: vidClip.v,
+        playerVars: YT_VARS,
+        events: {
+          onReady: () => { vReady = true; },
+          onError: e => { const b = $('#ytErr'); if (b) b.innerHTML = `<div class="result bad small" style="margin:6px 0">${esc(ytErrMsg(e.data))}</div>`; },
+        },
+      });
+    } catch (e) { const b = $('#ytErr'); if (b) b.innerHTML = `<div class="result bad small" style="margin:6px 0">${esc(e.message)}</div>`; }
+  }
+  epVid = {
+    segFor: i => vidClip?.segs.find(g => g.idx === i) || null,
+    clipId: () => vidClip?.id,
+    play(seg, r = 1) {
+      if (!vReady) { toast('영상이 아직 준비 중이에요'); return; }
+      if (st.playing) stopPlay();
+      vidStopSeg();
+      vp.setPlaybackRate(r); vp.seekTo(seg.s, true); vp.playVideo();
+      const t0 = Date.now();
+      vSegTimer = setInterval(() => {
+        const t = vp.getCurrentTime();
+        if (t >= seg.e || Date.now() - t0 > 30000) { vidStopSeg(); vp.pauseVideo(); }
+      }, 40);
+    },
+    stop() { vidStopSeg(); if (vReady && vp.getPlayerState() === 1) vp.pauseVideo(); },
+  };
+  // while the video plays, highlight the matching script line
+  const follow = setInterval(() => {
+    if (!vReady || !vidClip || vp.getPlayerState() !== 1 || $('#sheet') && !$('#sheet').hidden) return;
+    const t = vp.getCurrentTime();
+    let g = null;
+    for (const x of vidClip.segs) { if (x.idx != null && x.s <= t + 0.05) g = x; }
+    if (g && g.idx !== lastFollow) { lastFollow = g.idx; mark(g.idx); }
+  }, 300);
+  onLeave(() => { vLeft = true; clearInterval(follow); vidStopSeg(); epVid = null; try { vp?.destroy(); } catch { /* gone */ } });
+  actions.vidToggle = async () => {
+    vidShow = !vidShow;
+    $('#vidWrap').hidden = !vidShow;
+    $('#vidTog').textContent = vidShow ? '영상 숨기기 ▲' : '영상 보기 ▼';
+    if (!vidShow) epVid?.stop();
+    db.saveSettings({ epVideoShow: vidShow });
+  };
+  if ($('#vidSel')) $('#vidSel').onchange = async e => {
+    vidClip = epClips.find(c => c.id === e.target.value);
+    $('#vidGo').href = '#/yt/' + vidClip.id;
+    db.saveSettings({ epClip: { ...(s0.epClip || {}), [id]: vidClip.id } });
+    lastFollow = -1;
+    mountVid();
+  };
+  mountVid();
   let koStop = false;
   onLeave(() => { koStop = true; });
   actions.makeKo = async el => {
@@ -337,6 +411,7 @@ async function viewEpisode(id, lineArg) {
   }
   async function startPlay() {
     if (st.mode === 'role' && !st.filter) { toast('역할극은 위에서 내가 맡을 인물을 먼저 골라 주세요.'); return; }
+    epVid?.stop();
     st.playing = true;
     const my = ++st.token;
     $('#playBtn').textContent = '⏸ 멈춤';
@@ -379,12 +454,13 @@ async function viewEpisode(id, lineArg) {
 // ---------- line sheet (shadowing tools for one line) ----------
 async function openLineSheet(ep, i, savedKeys, onSavedChange, onMove) {
   const rec = new Recorder();
-  sheetCleanup = () => { rec.stop(); stopSpeaking(); };
+  sheetCleanup = () => { rec.stop(); stopSpeaking(); epVid?.stop(); };
   const [sp, raw] = ep.lines[i];
   const text = clean(raw);
   const key = `${ep.id}:${i}`;
   const tr = await db.get('trans', key);
   const mko = ((await db.get('kv', 'ko:' + ep.id)) || [])[i] || '';
+  const vSeg = epVid?.segFor(i) || null;
   let ytHit = null;
   for (const c of await ytClips()) {
     const g = c.ep === ep.id && c.segs.find(x => x.idx === i);
@@ -405,7 +481,9 @@ async function openLineSheet(ep, i, savedKeys, onSavedChange, onMove) {
       <button class="btn" data-act="save" id="saveBtn"><b>${savedKeys.has(key) ? '★' : '☆'}</b>${savedKeys.has(key) ? '저장됨' : '문장장'}</button>
     </div>
     <div id="checkRes"></div>
-    ${ytHit ? `<a class="btn primary block" style="margin-top:10px" href="#/yt/${ytHit.c.id}/${ytHit.g.id}">🎬 영상 속 실제 목소리로 연습</a>` : ''}
+    ${vSeg && vSeg.text && normText(vSeg.text) !== normText(text) ? `<div class="small" style="margin:8px 0 0">🎬 영상 속 대사: <b>${esc(vSeg.text)}</b></div>` : ''}
+    ${vSeg ? `<div class="row" style="margin-top:10px"><button class="btn primary grow" data-act="vPlay">🎬 영상으로 듣기</button><button class="btn grow" data-act="vSlow">🎬🐢 느리게</button></div>` : ''}
+    ${ytHit ? `<a class="btn ${vSeg ? 'soft' : 'primary'} block" style="margin-top:8px" href="#/yt/${ytHit.c.id}/${ytHit.g.id}">🎙 영상 목소리로 따라하기·녹음</a>` : ''}
     <div class="row" style="margin-top:10px">
       <button class="btn soft grow" data-act="mean" id="meanBtn">💡 뜻 · 표현 풀이</button>
       <a class="btn soft grow" href="#/write/${ep.id}/${i}">✍️ 작문 연습</a>
@@ -424,7 +502,9 @@ async function openLineSheet(ep, i, savedKeys, onSavedChange, onMove) {
   openSheet(html, {
     prev: () => move(-1),
     next: () => move(1),
-    say: () => { speak(text, { speaker: sp }); db.logActivity('shadow'); },
+    say: () => { epVid?.stop(); speak(text, { speaker: sp }); db.logActivity('shadow'); },
+    vPlay: () => { stopSpeaking(); epVid?.play(vSeg); db.logActivity('shadow'); },
+    vSlow: () => { stopSpeaking(); epVid?.play(vSeg, 0.5); },
     slow: () => speak(text, { speaker: sp, rate: 0.65 }),
     rec: async el => {
       if (rec.active) {
@@ -1405,6 +1485,8 @@ async function toggleKo() { await setShowKo((await db.settings()).showKo === fal
 
 // ================= YOUTUBE SHADOWING (played in YouTube's own embedded player, nothing downloaded) =================
 let ytApiP = null;
+let epVid = null; // controller for the video on the script screen (set while it is open)
+const YT_VARS = { playsinline: 1, rel: 0, modestbranding: 1, cc_load_policy: 1, cc_lang_pref: 'en', hl: 'en' };
 function loadYT() {
   if (window.YT?.Player) return Promise.resolve(window.YT);
   if (!ytApiP) {
@@ -1446,6 +1528,93 @@ async function addYtClip(url, epId = '') {
 }
 const normText = t => String(t).toLowerCase().replace(/[’']/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
+// ---- YouTube "Show transcript" text (or .srt / .vtt) -> timed lines ----
+const TS_RE = /^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?/;
+function tsSec(m) { return (+(m[1] || 0)) * 3600 + (+m[2]) * 60 + (+m[3]) + (m[4] ? +('0.' + m[4].padStart(3, '0')) : 0); }
+/** Returns [{s, e|null, text}] sorted by time. e is known only for .srt/.vtt. */
+function parseTranscript(raw) {
+  const out = [];
+  let curItem = null;
+  const tidy = t => t.replace(/<[^>]+>/g, ' ').replace(/\[[^\]]*\]|\([^)]*\)|♪+|^>>\s*|^-\s+/g, ' ').replace(/\s+/g, ' ').trim();
+  for (let line of String(raw).replace(/\r/g, '').split('\n')) {
+    line = line.trim();
+    if (!line || /^WEBVTT|^NOTE\b|^\d+$/.test(line)) continue;
+    // accessibility labels the transcript panel copies along: "3 seconds", "1 minute, 2 seconds", "1분 2초"
+    if (/^(\d+\s*(hours?|minutes?|seconds?)[,\s]*)+$/i.test(line) || /^(\d+\s*(시간|분|초)\s*)+$/.test(line)) continue;
+    const arrow = line.match(/^(\S+)\s*-->\s*(\S+)/);
+    if (arrow) {
+      const a = arrow[1].match(TS_RE), b = arrow[2].match(TS_RE);
+      if (a && b) { curItem = { s: tsSec(a), e: tsSec(b), text: '' }; out.push(curItem); continue; }
+    }
+    const m = line.match(TS_RE);
+    if (m && (line.length === m[0].length || /^\s/.test(line.slice(m[0].length)))) {
+      curItem = { s: tsSec(m), e: null, text: '' };
+      out.push(curItem);
+      line = line.slice(m[0].length);
+    }
+    if (!curItem) continue; // text before the first time stamp (panel title, search box…)
+    const t = tidy(line);
+    if (t) curItem.text = curItem.text ? curItem.text + ' ' + t : t;
+  }
+  return out.filter(x => x.text).sort((a, b) => a.s - b.s);
+}
+/** Which episode is this transcript from? Counts caption pieces found word for word in each episode. */
+async function guessEpisode(items) {
+  const probes = items.map(x => normText(x.text)).filter(t => t.split(' ').length >= 4).slice(0, 40);
+  if (probes.length < 2) return null;
+  let best = null;
+  for (const e of await db.allEpisodes()) {
+    const full = ' ' + e.lines.filter(l => l[0]).map(l => normText(clean(l[1]))).join(' ') + ' ';
+    const hits = probes.filter(p => full.includes(' ' + p + ' ')).length;
+    if (!best || hits > best.hits) best = { ep: e, hits };
+  }
+  return best && best.hits >= 2 && best.hits >= probes.length * 0.15 ? best.ep : null;
+}
+/**
+ * Caption pieces -> segments. Pieces that belong to the same script line are joined,
+ * the line's speaker is attached, and the video's own wording is kept as the text.
+ */
+function alignTranscript(items, ep, offset = 0) {
+  const toks = t => normText(t).split(' ').filter(Boolean);
+  const lines = ep ? ep.lines.map((l, i) => (l[0] && clean(l[1]) ? { i, sp: l[0], set: new Set(toks(clean(l[1]))) } : null)).filter(Boolean) : [];
+  const score = (ct, L) => {
+    if (!ct.length) return 0;
+    const common = ct.filter(w => L.set.has(w)).length;
+    if (ct.length === 1) return common && L.set.size <= 2 ? 0.8 : 0;
+    return common >= 2 ? common / ct.length : 0;
+  };
+  let p = 0;
+  const pieces = items.map((it, k) => {
+    const e = it.e ?? Math.min(items[k + 1] ? items[k + 1].s : it.s + 4, it.s + Math.max(2, toks(it.text).length * 0.5 + 1.5));
+    const piece = { s: it.s, e, text: it.text, idx: null, sp: '' };
+    if (!lines.length) return piece;
+    const ct = toks(it.text);
+    let best = null;
+    // stay on the current line if it fits, else look ahead (and a little back)
+    for (let j = Math.max(0, p - 3); j < Math.min(lines.length, p + 30); j++) {
+      const sc = score(ct, lines[j]) - (j < p ? 0.15 : 0) - (j - p) * 0.004;
+      if (sc >= 0.55 && (!best || sc > best.sc)) best = { j, sc };
+    }
+    if (best) { p = best.j; piece.idx = lines[best.j].i; piece.sp = lines[best.j].sp; }
+    return piece;
+  });
+  // join neighbours that are the same script line
+  const segs = [];
+  for (const pc of pieces) {
+    const last = segs[segs.length - 1];
+    if (last && pc.idx != null && last.idx === pc.idx && pc.s - last.e < 2.5) { last.text += ' ' + pc.text; last.e = Math.max(last.e, pc.e); continue; }
+    segs.push({ ...pc });
+  }
+  // panel time stamps are whole seconds: start a bit early, never overlap the next start by much
+  return segs.map((g, k) => {
+    const s = Math.max(0, g.s + offset - (items[0]?.e == null ? 0.3 : 0));
+    let e = g.e + offset + 0.2;
+    if (segs[k + 1]) e = Math.min(e, segs[k + 1].s + offset + 0.3);
+    return { id: uid(), s: +s.toFixed(2), e: +Math.max(s + 0.6, e).toFixed(2), idx: g.idx, sp: g.sp, text: g.text, ko: '', src: 'tr',
+      ...(g.idx != null && ep ? { st: clean(ep.lines[g.idx][1]) } : {}) };
+  });
+}
+
 async function viewYtList() {
   setHeader('유튜브 따라 말하기', { back: true });
   const clips = await ytClips();
@@ -1467,16 +1636,28 @@ async function viewYtList() {
 
 /** Sheet from the episode screen: videos linked to this episode, or add one. */
 async function ytEpisodeSheet(ep) {
-  const linked = (await ytClips()).filter(c => c.ep === ep.id);
+  const all = await ytClips();
+  const linked = all.filter(c => c.ep === ep.id);
+  const loose = all.filter(c => !c.ep);
   openSheet(`
     <h3 style="margin-top:0">🎬 ${esc(ep.id)}화 유튜브 영상</h3>
     ${linked.length ? `<div class="list">${linked.map(c => `<a href="#/yt/${c.id}" class="chev"><div class="grow">${esc(c.title || '영상')}<div class="small muted">구간 ${c.segs.length}개</div></div></a>`).join('')}</div>` : ''}
+    ${loose.length ? `<p class="small muted" style="margin-bottom:6px">아직 화가 정해지지 않은 영상 — 누르면 이 화와 연결돼요</p>
+      <div class="list">${loose.map(c => `<a href="#" data-act="attach" data-id="${c.id}"><div class="grow">🔗 ${esc(c.title || c.v)}<div class="small muted">구간 ${c.segs.length}개</div></div></a>`).join('')}</div>` : ''}
     <p class="small muted">유튜브에서 이 화 장면을 찾아 <b>공유 → 링크 복사</b> 후 붙여 넣으면 이 화의 대본과 바로 연결돼요.</p>
     <button class="btn block" data-act="find">🔍 유튜브에서 이 화 찾기</button>
     <input type="text" id="epYtUrl" placeholder="https://youtu.be/..." autocomplete="off" style="margin-top:8px">
     <button class="btn primary block" style="margin-top:8px" data-act="addHere">이 화와 연결해서 추가</button>`, {
     find: () => window.open('https://www.youtube.com/results?search_query=' + encodeURIComponent('friends ' + ep.title), '_blank'),
-    addHere: async () => { const c = await addYtClip($('#epYtUrl').value, ep.id); if (c) { closeSheet(); go('#/yt/' + c.id); } },
+    addHere: async () => { const c = await addYtClip($('#epYtUrl').value, ep.id); if (c) { closeSheet(); toast('연결했어요. 대본 위에 영상이 나와요'); route(); } },
+    attach: async el => {
+      const list = await ytClips();
+      const c = list.find(x => x.id === el.dataset.id);
+      if (!c) return;
+      c.ep = ep.id;
+      await db.put('kv', list, 'ytClips');
+      closeSheet(); toast('연결했어요. 대본 위에 영상이 나와요'); route();
+    },
   });
 }
 
@@ -1578,7 +1759,7 @@ async function viewYtClip(cid, segArg) {
     if (left || !$('#ytp')) return;
     player = new YT.Player('ytp', {
       videoId: clip.v,
-      playerVars: { playsinline: 1, rel: 0, modestbranding: 1 },
+      playerVars: YT_VARS,
       events: {
         onReady: async () => {
           ready = true;
@@ -1611,7 +1792,8 @@ async function viewYtClip(cid, segArg) {
     if (!ep) {
       box.innerHTML = `<h2>📜 대본과 연결하기</h2>
         <p class="small muted">이 영상이 어느 화의 어느 장면인지 알려 주면, 대본의 대사를 영상 속 실제 목소리에 맞춰 연습할 수 있어요. 대사를 직접 적을 필요가 없어요.</p>
-        <button class="btn primary block" data-act="link">🔍 들리는 대사로 장면 찾기</button>
+        <button class="btn primary block" data-act="paste">📋 유튜브 스크립트 붙여 넣기 (추천)</button>
+        <button class="btn block" style="margin-top:8px" data-act="link">🔍 들리는 대사로 장면 찾기</button>
         <details style="margin-top:10px"><summary class="small muted">대본 없이 직접 구간 찍기</summary>
           <button class="btn block" style="margin-top:8px" data-act="mark" id="markBtn">📍 구간 시작 찍기</button>
           <p class="small muted" style="margin:6px 0 0">대사가 시작될 때 <b>시작 찍기</b>, 끝날 때 <b>끝 찍기</b>를 눌러요.</p></details>`;
@@ -1621,6 +1803,7 @@ async function viewYtClip(cid, segArg) {
     const clt = cl ? clean(cl[1]) : '';
     box.innerHTML = `
       <div class="row between"><b class="small">📜 ${esc(ep.id)}. ${esc(ep.title)}</b><button class="btn sm" data-act="link">바꾸기</button></div>
+      <button class="btn sm block soft" style="margin-top:8px" data-act="paste">📋 유튜브 스크립트 붙여 넣기 → 대사·시간 자동</button>
       <button class="btn sm block" style="margin-top:8px" data-act="toggleSync">${st.syncOpen ? '🎯 대본 맞추기 닫기 ▲' : '🎯 대본 맞추기 열기 ▼'}</button>
       ${st.syncOpen ? `
       <p class="small muted" style="margin:8px 0">① 아래 대본에서 영상 속 첫 대사를 누르고 ② 🎯를 눌러 영상을 틀고 ③ <b>그 대사가 들리기 시작할 때마다 🎯</b>를 눌러요. 누를 때마다 다음 대사로 넘어가요. 장면이 끝나면 ⏹. PC에서는 <b>스페이스바</b>로도 🎯를 누를 수 있어요.</p>
@@ -1766,6 +1949,66 @@ async function viewYtClip(cid, segArg) {
     toast('연결했어요. 영상을 틀고 그 대사가 들리기 시작할 때 🎯를 누르세요', 4000);
   }
 
+  // ---- paste the video's own transcript ----
+  actions.paste = () => {
+    if (allPlaying) stopAll();
+    openSheet(`
+      <h3 style="margin-top:0">📋 유튜브 스크립트 붙여 넣기</h3>
+      <p class="small muted" style="margin-top:0">영상에서 <b>실제로 나오는 대사</b>와 시간을 한 번에 가져와요. 🎯를 누를 필요가 없어요.</p>
+      <ol class="small muted" style="padding-left:18px;margin:0 0 8px">
+        <li><b>PC</b> 유튜브에서 이 영상을 열고, 영상 아래 설명의 <b>…더보기 → 스크립트 표시</b></li>
+        <li>오른쪽 스크립트 칸의 첫 줄부터 마지막 줄까지 <b>드래그해서 복사</b> (Ctrl+C)</li>
+        <li>아래에 붙여 넣기 (Ctrl+V)</li></ol>
+      <button class="btn sm" data-act="openYt">유튜브에서 이 영상 열기 ↗</button>
+      <textarea id="trText" style="min-height:140px;margin-top:8px" placeholder="0:03&#10;How you doin'?&#10;0:05&#10;..."></textarea>
+      <div id="trInfo" class="small muted" style="margin:6px 0"></div>
+      <label class="field"><span>시간 보정 (자막이 소리보다 빠르거나 늦으면)</span>
+        <select id="trOff">${[-1, -0.5, 0, 0.5, 1].map(v => `<option value="${v}"${v === 0 ? ' selected' : ''}>${v === 0 ? '그대로' : (v > 0 ? v + '초 늦게' : -v + '초 빠르게')}</option>`).join('')}</select></label>
+      ${clip.segs.length ? `<label class="small" style="display:block;margin:6px 0"><input type="checkbox" id="trReplace" checked> 지금 있는 구간 ${clip.segs.length}개를 지우고 바꾸기</label>` : ''}
+      <button class="btn primary block" data-act="trGo" id="trGo">불러오기</button>
+      <p class="small muted" style="margin-bottom:0">💡 스크립트 칸의 시간은 초 단위라 ±1초쯤 어긋날 수 있어요. 대사를 눌러 −0.2초/+0.2초로 다듬으면 돼요. .srt/.vtt 자막 파일 내용도 붙여 넣을 수 있어요.</p>`, {
+      openYt: () => window.open('https://www.youtube.com/watch?v=' + clip.v, '_blank'),
+      trGo: async el => {
+        const items = parseTranscript($('#trText').value);
+        if (!items.length) { toast('시간(0:03 같은)이 붙은 스크립트를 못 찾았어요. 스크립트 칸을 통째로 복사해 주세요', 4000); return; }
+        busy(el, true, '맞추는 중…');
+        try {
+          if (!ep) {
+            const g = await guessEpisode(items);
+            if (g) {
+              clip.ep = g.id; ep = g; koArr = (await db.get('kv', 'ko:' + g.id)) || [];
+              toast(`${g.id}화 "${g.title}"로 보여서 연결했어요`, 3500);
+            }
+          }
+          const segs = alignTranscript(items, ep, Number($('#trOff').value));
+          if (canTranslate) {
+            for (const g of segs) { g.ko = await translateText(g.text); if (left) return; }
+          } else for (const g of segs) if (g.idx != null) g.ko = koArr[g.idx] || '';
+          const keep = $('#trReplace') && !$('#trReplace').checked ? clip.segs : [];
+          clip.segs = [...keep, ...segs].sort((a, b) => a.s - b.s);
+          openSync = null; undoStack.length = 0; st.syncOpen = false;
+          initCursor();
+          await saveClip();
+          closeSheet();
+          renderLink(); renderSegs(); renderChips();
+          const matched = segs.filter(g => g.idx != null).length;
+          toast(`대사 ${segs.length}개를 불러왔어요${ep ? ` (대본과 맞춘 것 ${matched}개)` : ''}`, 4000);
+        } catch (e) { toast('불러오지 못했어요: ' + e.message, 4000); console.error(e); }
+        busy(el, false);
+      },
+    });
+    let tmr;
+    $('#trText').oninput = () => {
+      clearTimeout(tmr);
+      tmr = setTimeout(() => {
+        const items = parseTranscript($('#trText')?.value || '');
+        const box = $('#trInfo'); if (!box) return;
+        box.textContent = items.length ? `✅ 대사 ${items.length}줄 인식 (${fmtT(items[0].s)} ~ ${fmtT(items[items.length - 1].s)})` : ($('#trText').value.trim() ? '⚠️ 시간이 붙은 줄을 못 찾았어요' : '');
+      }, 250);
+    };
+    $('#trText').focus();
+  };
+
   // ---- manual marking (no script) ----
   actions.mark = async el => {
     if (!ready) { toast('영상이 아직 준비 중이에요'); return; }
@@ -1803,7 +2046,7 @@ async function viewYtClip(cid, segArg) {
         const mine = st.mode === 'role' && st.hideMine && st.me && g.sp === st.me;
         const dim = st.mode === 'listen' && st.me && g.sp !== st.me;
         return `<a href="#" data-act="seg" data-k="${k}" id="seg-${g.id}" class="${mine ? 'seg-mine' : ''}${dim ? ' dim' : ''}"><div class="grow">
-          <div class="small muted">${fmtT(g.s)}${g.sp ? ` · <span class="${spClass(g.sp)}"><b>${esc(g.sp)}</b></span>` : ''}</div>
+          <div class="small muted">${fmtT(g.s)}${g.sp ? ` · <span class="${spClass(g.sp)}"><b>${esc(g.sp)}</b></span>` : (g.src === 'tr' && ep ? ' · <span class="badge">대본에 없음</span>' : '')}${g.st && normText(g.st) !== normText(g.text) ? ' · <span class="badge warn">대본과 다름</span>' : ''}</div>
           <div class="tx">${g.text ? esc(g.text) : '<span class="muted">(대사를 아직 안 적었어요)</span>'}</div>
           ${g.ko ? `<span class="ko">${esc(g.ko)}</span>` : ''}</div></a>`;
       }).join('')}</div>`
@@ -1886,6 +2129,7 @@ async function viewYtClip(cid, segArg) {
           <span><button class="btn sm" data-act="prev" ${k <= 0 ? 'disabled' : ''}>‹ 이전</button> <button class="btn sm" data-act="next" ${k >= clip.segs.length - 1 ? 'disabled' : ''}>다음 ›</button></span></div>
         <div class="sheet-line">${seg.text ? esc(seg.text) : '<span class="muted small">아래에 대사를 적어 두면 문장장에 저장할 수 있어요</span>'}</div>
         ${seg.ko ? `<div class="ko" style="margin:-6px 0 12px">${esc(seg.ko)}</div>` : ''}
+        ${seg.st && normText(seg.st) !== normText(seg.text) ? `<div class="small muted" style="margin:-4px 0 12px">📜 대본: ${esc(seg.st)}</div>` : ''}
         <div class="tools">
           <button class="btn" data-act="play"><b>▶</b>듣기</button>
           <button class="btn" data-act="loop" id="loopBtn"><b>🔁</b>반복</button>
