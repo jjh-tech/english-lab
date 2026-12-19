@@ -1330,6 +1330,14 @@ async function viewSettings() {
     </div>
 
     <div class="card">
+      <h2>🎬 영상 연결 주고받기</h2>
+      <p class="small muted">유튜브 영상 목록, 연결된 에피소드, 대사 타이밍만 파일로 옮겨요. 문장장·학습 기록·OPIc 같은 개인 기록은 들어가지 않아요.<br>
+      불러올 때 이 폰에 이미 있는 영상은 그대로 두고 새 영상만 더해요. (타이밍이 비어 있는 영상만 채워 넣어요)</p>
+      <input type="file" id="ytFile" accept=".json,application/json" hidden>
+      <div class="row"><button class="btn grow" data-act="ytExport">영상 연결 내보내기</button><button class="btn grow" data-act="ytImport">영상 연결 불러오기</button></div>
+    </div>
+
+    <div class="card">
       <h2>🤖 Claude API</h2>
       <label class="field"><span>API 키 (이 휴대폰에만 저장돼요)</span><input type="password" id="key" value="${esc(s.apiKey)}" placeholder="sk-ant-..." autocomplete="off"></label>
       <label class="field"><span>모델</span><select id="model">${ai.MODELS.map(m => `<option value="${m.id}" ${m.id === s.model ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
@@ -1484,6 +1492,46 @@ async function viewSettings() {
       await db.putMany('kv', Object.entries(d.eps).map(([id, arr]) => ['ko:' + id, arr]));
       toast(`${Object.keys(d.eps).length}편 해석을 불러왔어요`);
       route();
+    } catch (err) { toast('❌ ' + err.message, 4000); }
+  };
+  actions.ytExport = async () => {
+    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created }) => ({ id, v, title, ep, segs, created }));
+    if (!clips.length) { toast('아직 추가한 영상이 없어요'); return; }
+    const blob = new Blob([JSON.stringify({ app: 'english-lab-yt', version: 1, clips })], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `english-lab-videos-${db.today()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    const timed = clips.filter(c => c.segs?.length).length;
+    toast(`영상 ${clips.length}개 (타이밍 있는 영상 ${timed}개)를 저장했어요`);
+  };
+  actions.ytImport = () => $('#ytFile').click();
+  $('#ytFile').onchange = async e => {
+    const f = e.target.files?.[0];
+    e.target.value = '';
+    if (!f) return;
+    try {
+      const d = JSON.parse(await f.text());
+      if (d.app !== 'english-lab-yt' || !Array.isArray(d.clips)) throw new Error('영상 연결 파일이 아니에요');
+      const list = await ytClips();
+      let added = 0, filled = 0, kept = 0;
+      for (const c of d.clips) {
+        if (!c || !c.v) continue;
+        const mine = list.find(x => x.v === c.v);
+        if (!mine) {
+          list.push({ id: list.some(x => x.id === c.id) ? uid() : (c.id || uid()), v: c.v, title: c.title || '',
+            ep: c.ep || '', segs: Array.isArray(c.segs) ? c.segs : [], created: c.created || Date.now() });
+          added++;
+        } else if (!mine.segs?.length && c.segs?.length) {
+          mine.segs = c.segs;
+          if (!mine.ep) mine.ep = c.ep || '';
+          if (!mine.title) mine.title = c.title || '';
+          filled++;
+        } else kept++;
+      }
+      await db.put('kv', list, 'ytClips');
+      toast(`새 영상 ${added}개 추가${filled ? `, 타이밍 ${filled}개 채움` : ''}${kept ? `, 이미 있던 ${kept}개는 그대로` : ''}`, 4000);
     } catch (err) { toast('❌ ' + err.message, 4000); }
   };
   $('#voiceVariety').onchange = e => db.saveSettings({ voiceVariety: e.target.checked });
