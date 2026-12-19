@@ -241,7 +241,8 @@ async function viewEpisode(id, lineArg) {
   setHeader(`${ep.id}. ${ep.title.replace(/^The One /i, '… ')}`, { back: true,
     right: `${koBtnHtml(s0.showKo !== false)} <button class="btn sm" data-act="ytSearch" title="유튜브 영상">🎬</button>` });
   const ko = (await db.get('kv', 'ko:' + id)) || [];
-  const epClips = (await ytClips()).filter(c => c.ep === id);
+  // videos of this episode in story order (where their scene is in the script; unknown ones last)
+  const epClips = (await ytClips()).filter(c => c.ep === id).sort((x, y) => (x.start ?? 1e9) - (y.start ?? 1e9));
   const ytLines = new Set(epClips.flatMap(c => c.segs.filter(g => g.idx != null).map(g => g.idx)));
   let vidClip = epClips.find(c => c.id === s0.epClip?.[id]) || epClips[0] || null;
   let vidShow = s0.epVideoShow !== false;
@@ -336,6 +337,7 @@ async function viewEpisode(id, lineArg) {
   };
   actions.line = el => {
     const i = Number(el.dataset.i);
+    if (tapAnchor(i)) return;
     st.selected = i;
     if (st.playing) stopPlay();
     mark(i);
@@ -395,10 +397,17 @@ async function viewEpisode(id, lineArg) {
       ko: g.ko || (g.idx != null ? ko[g.idx] || '' : '') };
   };
   // the scene of the script a video shows (clip.start = a line inside it), for videos without timings yet
+  const EST_RATE = 2.6; // words (+2 per line for the pause) per second, a natural sitcom pace
+  const lineWeight = i => words(clean(ep.lines[i][1])).length + 2;
   const isBreak = i => !ep.lines[i][0] && /^\W*(scene|cut|closing|opening|commercial|end\b|time lapse|later|flashback|back to)/i.test(ep.lines[i][1]);
   function sceneOf(c) {
     if (!c || c.start == null || !ep.lines[c.start]) return null;
     let a = c.start; while (a > 0 && !isBreak(a) && c.start - a < 40) a--;
+    if (c.dur > 0) { // a video can run past its scene: show as many lines as fit in its length
+      let b = a, w = 0;
+      while (b + 1 < ep.lines.length && w < c.dur * EST_RATE * 1.15 && b - a < 150) { b++; if (ep.lines[b][0]) w += lineWeight(b); }
+      return { a, b, at: c.start };
+    }
     let b = c.start + 1; while (b < ep.lines.length && !isBreak(b) && b - c.start < 45) b++;
     return { a, b: b - 1, at: c.start };
   }
@@ -408,6 +417,54 @@ async function viewEpisode(id, lineArg) {
     if (!sc) return null;
     for (let i = sc.a; i <= sc.b; i++) elAt(i)?.classList.add('scene');
     return sc;
+  }
+  // ---- no timings yet: guess the line being spoken from the video time (an even pace of words),
+  // corrected whenever the user taps the line they hear ----
+  const est = { sc: null, idx: [], cum: [], total: 0, rate: 0, t0: 0, w0: 0, prev: null, cur: -1 };
+  function estReset() {
+    const sc = !vidClip?.segs.length && sceneOf(vidClip);
+    Object.assign(est, { sc: sc || null, idx: [], cum: [], total: 0, rate: 0, t0: 1.5, w0: 0, prev: null, cur: -1 });
+    if (!sc) return;
+    for (let i = sc.a; i <= sc.b; i++) {
+      if (!ep.lines[i][0]) continue;
+      est.idx.push(i); est.cum.push(est.total);
+      est.total += lineWeight(i);
+    }
+  }
+  function estAt(t, dur) {
+    if (!est.idx.length) return -1;
+    if (!est.rate) est.rate = EST_RATE;
+    const w = est.w0 + (t - est.t0) * est.rate;
+    let k = 0;
+    while (k + 1 < est.cum.length && est.cum[k + 1] <= w) k++;
+    return est.idx[k];
+  }
+  function estAnchor(i, t) {
+    const k = est.idx.indexOf(i);
+    if (k < 0) return false;
+    const w = est.cum[k];
+    if (est.prev && t - est.prev.t > 4 && w > est.prev.w) est.rate = Math.min(6, Math.max(1, (w - est.prev.w) / (t - est.prev.t)));
+    est.prev = { t, w }; est.t0 = t; est.w0 = w;
+    return true;
+  }
+  function showEst(i) {
+    if (i < 0) return;
+    if (st.view === 'focus') {
+      const list = $('#focus .scene-list');
+      if (!list) return;
+      list.querySelectorAll('.ln.cur').forEach(x => x.classList.remove('cur'));
+      const el = list.querySelector(`.ln[data-i="${i}"]`);
+      if (el) { el.classList.add('cur'); list.scrollTo({ top: el.offsetTop - list.offsetTop - list.clientHeight / 3, behavior: 'smooth' }); }
+    } else mark(i);
+  }
+  const vidPlaying = () => vReady && vp?.getPlayerState?.() === 1;
+  // tapping a line while the video plays = "this line is being spoken now"
+  function tapAnchor(i) {
+    if (!est.sc || !vidPlaying() || i < est.sc.a || i > est.sc.b) return false;
+    if (!estAnchor(i, vp.getCurrentTime())) return false;
+    est.cur = i; showEst(i);
+    toast('여기에 맞췄어요. 이제 이 속도로 따라가요', 1500);
+    return true;
   }
   function renderFocus() {
     const box = $('#focus');
@@ -419,16 +476,17 @@ async function viewEpisode(id, lineArg) {
         box.innerHTML = `<div class="empty small">아직 영상과 맞춘 대사가 없어요.<br><a class="btn sm primary" style="margin-top:10px" href="#/yt/${vidClip.id}">연습 화면 → 📋 스크립트 붙여 넣기</a></div>`;
         return;
       }
-      const rows = [];
+      const rows = [], curI = est.cur >= 0 ? est.cur : sc.at;
       for (let i = sc.a; i <= sc.b; i++) {
         const l = ep.lines[i];
         rows.push(l[0]
-          ? `<div class="ln${i === sc.at ? ' cur' : ''}" data-act="sceneLine" data-i="${i}"><span class="sp ${spClass(l[0])}">${esc(l[0])}</span><span class="tx">${fmtLine(l[1])}</span>${ko[i] ? `<span class="ko">${esc(ko[i])}</span>` : ''}</div>`
+          ? `<div class="ln${i === curI ? ' cur' : ''}" data-act="sceneLine" data-i="${i}"><span class="sp ${spClass(l[0])}">${esc(l[0])}</span><span class="tx">${fmtLine(l[1])}</span>${ko[i] ? `<span class="ko">${esc(ko[i])}</span>` : ''}</div>`
           : `<div class="ln note">${esc(l[1])}</div>`);
       }
       box.innerHTML = `
-        <div class="small muted" style="margin:4px 0 8px">🎬 이 영상은 대본의 아래 장면이에요. 영상을 보면서 따라 읽어 보세요.<br>
-          스크립트를 붙여 넣으면 영상에 맞춰 한 줄씩 자동으로 넘어가요.</div>
+        <div class="small muted" style="margin:4px 0 8px">🎬 이 영상의 장면이에요. ▶ 영상을 틀면 대본이 <b>대략</b> 따라 내려가요.<br>
+          어긋나면 재생 중에 <b>지금 들리는 대사를 누르세요</b> — 그 자리와 속도로 다시 맞춰요. (멈춘 상태에서 누르면 듣기·녹음 도구)<br>
+          스크립트를 붙여 넣으면 한 줄 한 줄 정확하게 맞출 수 있어요.</div>
         <div class="scene-list">${rows.join('')}</div>
         <div class="row f-btns">
           <button class="btn grow" data-act="epView" data-v="full">📜 전체 대본에서 보기</button>
@@ -468,6 +526,7 @@ async function viewEpisode(id, lineArg) {
   }
   actions.sceneLine = el => {
     const i = Number(el.dataset.i);
+    if (tapAnchor(i)) return;
     epVid?.stop();
     openLineSheet(ep, i, savedKeys, () => { lineEls.forEach((x, k) => x.classList.toggle('saved', savedKeys.has(`${id}:${k}`))); }, j => { st.selected = j; mark(j); });
   };
@@ -498,6 +557,12 @@ async function viewEpisode(id, lineArg) {
     const t = vp.getCurrentTime();
     if (Math.abs(t - lastT) < 0.05) return; // paused and not moved
     lastT = t;
+    if (!vidClip.segs.length) { // no timings: estimate
+      if (!est.sc || !vidPlaying()) return;
+      const i = estAt(t, vp.getDuration());
+      if (i !== est.cur) { est.cur = i; showEst(i); }
+      return;
+    }
     let k = -1;
     vidClip.segs.forEach((x, j) => { if (x.s <= t + 0.05) k = j; });
     if (k === focusK) return;
@@ -520,6 +585,7 @@ async function viewEpisode(id, lineArg) {
     $('#vidGo').href = '#/yt/' + vidClip.id;
     db.saveSettings({ epClip: { ...(s0.epClip || {}), [id]: vidClip.id } });
     lastFollow = -1; focusK = -1; lastT = -1; st.selected = -1;
+    estReset();
     applyView();
     mountVid();
   };
@@ -584,6 +650,7 @@ async function viewEpisode(id, lineArg) {
   }
 
   applyFilter();
+  estReset();
   applyView();
   if (st.selected >= 0) setTimeout(() => mark(st.selected), 50);
 }
@@ -1538,7 +1605,7 @@ async function viewSettings() {
     } catch (err) { toast('❌ ' + err.message, 4000); }
   };
   actions.ytExport = async () => {
-    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created, start }) => ({ id, v, title, ep, segs, created, start }));
+    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created, start, dur }) => ({ id, v, title, ep, segs, created, start, dur }));
     if (!clips.length) { toast('아직 추가한 영상이 없어요'); return; }
     const blob = new Blob([JSON.stringify({ app: 'english-lab-yt', version: 1, clips })], { type: 'application/json' });
     const a = document.createElement('a');
@@ -1566,6 +1633,7 @@ async function viewSettings() {
           const n = { id: list.some(x => x.id === c.id) ? uid() : (c.id || uid()), v: c.v, title: c.title || '',
             ep: c.ep || '', segs: Array.isArray(c.segs) ? c.segs : [], created: c.created || Date.now() };
           if (Number.isInteger(c.start)) n.start = c.start;
+          if (c.dur > 0) n.dur = c.dur;
           list.push(n);
           added++;
         } else {
@@ -1574,6 +1642,7 @@ async function viewSettings() {
           if (mine.start == null && Number.isInteger(c.start) && mine.ep === c.ep) { mine.start = c.start; changed = true; }
           if (!mine.segs?.length && c.segs?.length) { mine.segs = c.segs; changed = true; }
           if (!mine.title && c.title) mine.title = c.title;
+          if (!mine.dur && c.dur > 0) mine.dur = c.dur;
           if (changed) filled++; else kept++;
         }
       }
