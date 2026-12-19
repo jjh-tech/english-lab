@@ -394,12 +394,47 @@ async function viewEpisode(id, lineArg) {
     return { sp: g.sp || (g.idx != null ? ep.lines[g.idx][0] : ''), main, sc: sc && normText(sc) !== normText(main) ? sc : '',
       ko: g.ko || (g.idx != null ? ko[g.idx] || '' : '') };
   };
+  // the scene of the script a video shows (clip.start = a line inside it), for videos without timings yet
+  const isBreak = i => !ep.lines[i][0] && /^\W*(scene|cut|closing|opening|commercial|end\b|time lapse|later|flashback|back to)/i.test(ep.lines[i][1]);
+  function sceneOf(c) {
+    if (!c || c.start == null || !ep.lines[c.start]) return null;
+    let a = c.start; while (a > 0 && !isBreak(a) && c.start - a < 40) a--;
+    let b = c.start + 1; while (b < ep.lines.length && !isBreak(b) && b - c.start < 45) b++;
+    return { a, b: b - 1, at: c.start };
+  }
+  function markScene() {
+    lineEls.forEach(el => el.classList.remove('scene'));
+    const sc = !vidClip?.segs.length && sceneOf(vidClip);
+    if (!sc) return null;
+    for (let i = sc.a; i <= sc.b; i++) elAt(i)?.classList.add('scene');
+    return sc;
+  }
   function renderFocus() {
     const box = $('#focus');
     if (!box || st.view !== 'focus') return;
     const segs = vidClip?.segs || [];
     if (!segs.length) {
-      box.innerHTML = `<div class="empty small">아직 영상과 맞춘 대사가 없어요.<br><a class="btn sm primary" style="margin-top:10px" href="#/yt/${vidClip.id}">연습 화면 → 📋 스크립트 붙여 넣기</a></div>`;
+      const sc = sceneOf(vidClip);
+      if (!sc) {
+        box.innerHTML = `<div class="empty small">아직 영상과 맞춘 대사가 없어요.<br><a class="btn sm primary" style="margin-top:10px" href="#/yt/${vidClip.id}">연습 화면 → 📋 스크립트 붙여 넣기</a></div>`;
+        return;
+      }
+      const rows = [];
+      for (let i = sc.a; i <= sc.b; i++) {
+        const l = ep.lines[i];
+        rows.push(l[0]
+          ? `<div class="ln${i === sc.at ? ' cur' : ''}" data-act="sceneLine" data-i="${i}"><span class="sp ${spClass(l[0])}">${esc(l[0])}</span><span class="tx">${fmtLine(l[1])}</span>${ko[i] ? `<span class="ko">${esc(ko[i])}</span>` : ''}</div>`
+          : `<div class="ln note">${esc(l[1])}</div>`);
+      }
+      box.innerHTML = `
+        <div class="small muted" style="margin:4px 0 8px">🎬 이 영상은 대본의 아래 장면이에요. 영상을 보면서 따라 읽어 보세요.<br>
+          스크립트를 붙여 넣으면 영상에 맞춰 한 줄씩 자동으로 넘어가요.</div>
+        <div class="scene-list">${rows.join('')}</div>
+        <div class="row f-btns">
+          <button class="btn grow" data-act="epView" data-v="full">📜 전체 대본에서 보기</button>
+          <a class="btn primary grow" href="#/yt/${vidClip.id}">📋 스크립트 붙여 넣기</a></div>`;
+      const cur = box.querySelector('.ln.cur');
+      if (cur) setTimeout(() => cur.scrollIntoView({ block: 'center' }), 50);
       return;
     }
     const k = Math.max(0, focusK);
@@ -426,9 +461,16 @@ async function viewEpisode(id, lineArg) {
     const focus = st.view === 'focus' && !!vidClip;
     view.classList.toggle('focus-mode', focus);
     $$('#viewTabs [data-act=epView]').forEach(b => b.classList.toggle('primary', b.dataset.v === (focus ? 'focus' : 'full')));
+    const sc = markScene();
     if (focus) renderFocus();
     else if (lastFollow >= 0) setTimeout(() => mark(lastFollow), 50);
+    else if (sc && st.selected < 0) setTimeout(() => scrollToVisible(elAt(sc.a), $('.player')), 50);
   }
+  actions.sceneLine = el => {
+    const i = Number(el.dataset.i);
+    epVid?.stop();
+    openLineSheet(ep, i, savedKeys, () => { lineEls.forEach((x, k) => x.classList.toggle('saved', savedKeys.has(`${id}:${k}`))); }, j => { st.selected = j; mark(j); });
+  };
   onLeave(() => view.classList.remove('focus-mode'));
   actions.epView = el => {
     st.view = el.dataset.v;
@@ -477,8 +519,8 @@ async function viewEpisode(id, lineArg) {
     vidClip = epClips.find(c => c.id === e.target.value);
     $('#vidGo').href = '#/yt/' + vidClip.id;
     db.saveSettings({ epClip: { ...(s0.epClip || {}), [id]: vidClip.id } });
-    lastFollow = -1; focusK = -1; lastT = -1;
-    renderFocus();
+    lastFollow = -1; focusK = -1; lastT = -1; st.selected = -1;
+    applyView();
     mountVid();
   };
   mountVid();
@@ -1335,6 +1377,7 @@ async function viewSettings() {
       불러올 때 이 폰에 이미 있는 영상은 그대로 두고 새 영상만 더해요. (타이밍이 비어 있는 영상만 채워 넣어요)</p>
       <input type="file" id="ytFile" accept=".json,application/json" hidden>
       <div class="row"><button class="btn grow" data-act="ytExport">영상 연결 내보내기</button><button class="btn grow" data-act="ytImport">영상 연결 불러오기</button></div>
+      <div class="row" style="margin-top:8px"><button class="btn sm grow" data-act="ytClear">🗑 이 폰의 영상 모두 지우기</button></div>
     </div>
 
     <div class="card">
@@ -1495,7 +1538,7 @@ async function viewSettings() {
     } catch (err) { toast('❌ ' + err.message, 4000); }
   };
   actions.ytExport = async () => {
-    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created }) => ({ id, v, title, ep, segs, created }));
+    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created, start }) => ({ id, v, title, ep, segs, created, start }));
     if (!clips.length) { toast('아직 추가한 영상이 없어요'); return; }
     const blob = new Blob([JSON.stringify({ app: 'english-lab-yt', version: 1, clips })], { type: 'application/json' });
     const a = document.createElement('a');
@@ -1520,19 +1563,31 @@ async function viewSettings() {
         if (!c || !c.v) continue;
         const mine = list.find(x => x.v === c.v);
         if (!mine) {
-          list.push({ id: list.some(x => x.id === c.id) ? uid() : (c.id || uid()), v: c.v, title: c.title || '',
-            ep: c.ep || '', segs: Array.isArray(c.segs) ? c.segs : [], created: c.created || Date.now() });
+          const n = { id: list.some(x => x.id === c.id) ? uid() : (c.id || uid()), v: c.v, title: c.title || '',
+            ep: c.ep || '', segs: Array.isArray(c.segs) ? c.segs : [], created: c.created || Date.now() };
+          if (Number.isInteger(c.start)) n.start = c.start;
+          list.push(n);
           added++;
-        } else if (!mine.segs?.length && c.segs?.length) {
-          mine.segs = c.segs;
-          if (!mine.ep) mine.ep = c.ep || '';
-          if (!mine.title) mine.title = c.title || '';
-          filled++;
-        } else kept++;
+        } else {
+          let changed = false;
+          if (!mine.ep && c.ep) { mine.ep = c.ep; changed = true; }
+          if (mine.start == null && Number.isInteger(c.start) && mine.ep === c.ep) { mine.start = c.start; changed = true; }
+          if (!mine.segs?.length && c.segs?.length) { mine.segs = c.segs; changed = true; }
+          if (!mine.title && c.title) mine.title = c.title;
+          if (changed) filled++; else kept++;
+        }
       }
       await db.put('kv', list, 'ytClips');
-      toast(`새 영상 ${added}개 추가${filled ? `, 타이밍 ${filled}개 채움` : ''}${kept ? `, 이미 있던 ${kept}개는 그대로` : ''}`, 4000);
+      toast(`새 영상 ${added}개 추가${filled ? `, 기존 영상 ${filled}개 정보 채움` : ''}${kept ? `, 이미 있던 ${kept}개는 그대로` : ''}`, 4000);
     } catch (err) { toast('❌ ' + err.message, 4000); }
+  };
+  actions.ytClear = async () => {
+    const list = await ytClips();
+    if (!list.length) { toast('지울 영상이 없어요'); return; }
+    const timed = list.filter(c => c.segs?.length).length;
+    if (!confirm(`이 폰의 영상 ${list.length}개를 모두 지울까요?${timed ? `\n영상과 맞춘 타이밍(${timed}개 영상)도 함께 지워져요.` : ''}\n문장장·학습 기록은 그대로 남아요.`)) return;
+    await db.del('kv', 'ytClips');
+    toast('영상을 모두 지웠어요');
   };
   $('#voiceVariety').onchange = e => db.saveSettings({ voiceVariety: e.target.checked });
   $('#accentMix').onchange = e => db.saveSettings({ accentMix: e.target.checked });
@@ -1863,7 +1918,14 @@ async function viewYtClip(cid, segArg) {
   function initCursor() {
     if (!ep) { cursor = -1; return; }
     const done = clip.segs.filter(g => g.idx != null).map(g => g.idx);
-    cursor = done.length ? nextSpoken(Math.max(...done)) : nextSpoken(-1);
+    if (done.length) { cursor = nextSpoken(Math.max(...done)); return; }
+    // a video of one scene: start 🎯 timing at that scene, not at the top of the episode
+    let a = clip.start != null && ep.lines[clip.start] ? clip.start : -1;
+    if (a > 0) {
+      const brk = i => !ep.lines[i][0] && /^\W*(scene|cut|closing|opening|commercial|end\b|time lapse|later|flashback|back to)/i.test(ep.lines[i][1]);
+      for (let k = 0; a > 0 && !brk(a) && k < 40; k++) a--;
+    }
+    cursor = nextSpoken(a - 1 < -1 ? -1 : a - 1);
   }
   initCursor();
 
@@ -2082,6 +2144,7 @@ async function viewYtClip(cid, segArg) {
       if (!confirm('다른 화로 바꾸면 대본에 맞춘 구간이 지워져요. 바꿀까요?')) return;
       clip.segs = clip.segs.filter(g => g.idx == null);
     }
+    if (clip.ep !== epId) delete clip.start;
     clip.ep = epId;
     ep = await db.get('episodes', epId);
     koArr = (await db.get('kv', 'ko:' + epId)) || [];

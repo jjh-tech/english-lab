@@ -234,3 +234,7 @@ body.hide-ko .ko, body.hide-ko .kobar { display: none; }
 .hide-ko .f-ko { display: none; }
 .f-sc { font-size: 13px; color: var(--muted); margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 6px; }
 .f-btns { margin: 10px 0 6px; }
+/* the scene a video shows, before it has timings */
+.ln.scene { box-shadow: inset 3px 0 0 var(--accent); }
+.scene-list { max-height: 46vh; overflow-y: auto; border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 12px; padding: 4px 6px; margin-bottom: 8px; }
+.scene-list .ln { cursor: pointer; }
