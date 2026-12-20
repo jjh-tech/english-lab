@@ -250,6 +250,9 @@ async function viewEpisode(id, lineArg) {
   const speakers = MAIN.filter(m => ep.lines.some(l => l[0] === m));
   const st = { filter: '', selected: lineArg ? Number(lineArg) : -1, playing: false, token: 0, gap: true, hideMine: true, mode: 'listen',
     view: vidClip && !lineArg ? (s0.epView || 'focus') : 'full' };
+  // how fast the yellow line moves when a video has no timings yet
+  const SPEEDS = [['slow', '🐢 느리게', 0.85], ['mid', '보통', 1], ['fast', '🐇 빠르게', 1.15]];
+  let estMul = (SPEEDS.find(x => x[0] === s0.estSpeed) || SPEEDS[1])[2];
 
   view.innerHTML = `
     <div class="player">
@@ -261,7 +264,9 @@ async function viewEpisode(id, lineArg) {
         <div id="ytErr"></div>
         <div class="seg-tabs" id="viewTabs">
           <button class="btn sm" data-act="epView" data-v="focus">🎯 현재 대사</button>
-          <button class="btn sm" data-act="epView" data-v="full">📜 전체 대본</button></div>`
+          <button class="btn sm" data-act="epView" data-v="full">📜 전체 대본</button></div>
+        <div class="row small est-speed" id="estSpeed" hidden><span class="muted">노란 줄 속도</span>
+          ${SPEEDS.map(([k, label]) => `<button class="btn sm" data-act="estSpeed" data-k="${k}">${label}</button>`).join('')}</div>`
       : `<button class="btn soft block small" data-act="ytSearch" style="margin-bottom:8px">🎬 이 화 유튜브 영상 연결하기</button>`}
       <div id="ctrlBox">
       <div class="chips" id="chips">
@@ -397,7 +402,7 @@ async function viewEpisode(id, lineArg) {
       ko: g.ko || (g.idx != null ? ko[g.idx] || '' : '') };
   };
   // the scene of the script a video shows (clip.start = a line inside it), for videos without timings yet
-  const EST_RATE = 2.6; // words (+2 per line for the pause) per second, a natural sitcom pace
+  const EST_RATE = 2.3; // words (+2 per line for the pause) per second, a natural sitcom pace with laughs
   const lineWeight = i => words(clean(ep.lines[i][1])).length + 2;
   const isBreak = i => !ep.lines[i][0] && /^\W*(scene|cut|closing|opening|commercial|end\b|time lapse|later|flashback|back to)/i.test(ep.lines[i][1]);
   function sceneOf(c) {
@@ -433,7 +438,7 @@ async function viewEpisode(id, lineArg) {
   }
   function estAt(t, dur) {
     if (!est.idx.length) return -1;
-    if (!est.rate) est.rate = EST_RATE;
+    if (!est.rate) est.rate = EST_RATE * estMul;
     const w = est.w0 + (t - est.t0) * est.rate;
     let k = 0;
     while (k + 1 < est.cum.length && est.cum[k + 1] <= w) k++;
@@ -520,10 +525,30 @@ async function viewEpisode(id, lineArg) {
     view.classList.toggle('focus-mode', focus);
     $$('#viewTabs [data-act=epView]').forEach(b => b.classList.toggle('primary', b.dataset.v === (focus ? 'focus' : 'full')));
     const sc = markScene();
+    const sp = $('#estSpeed');
+    if (sp) {
+      sp.hidden = !est.sc;
+      const cur = (SPEEDS.find(x => x[2] === estMul) || SPEEDS[1])[0];
+      $$('[data-act=estSpeed]', sp).forEach(b => b.classList.toggle('primary', b.dataset.k === cur));
+    }
     if (focus) renderFocus();
     else if (lastFollow >= 0) setTimeout(() => mark(lastFollow), 50);
+    else if (sc && est.cur >= 0) setTimeout(() => mark(est.cur), 50);
     else if (sc && st.selected < 0) setTimeout(() => scrollToVisible(elAt(sc.a), $('.player')), 50);
   }
+  actions.estSpeed = el => {
+    const sp = SPEEDS.find(x => x[0] === el.dataset.k) || SPEEDS[1];
+    // keep the line we are on, go on from here at the new pace
+    if (est.sc && vidPlaying() && est.rate) {
+      const t = vp.getCurrentTime();
+      est.w0 = est.w0 + (t - est.t0) * est.rate; est.t0 = t;
+    }
+    est.rate = est.rate ? est.rate / estMul * sp[2] : 0;
+    estMul = sp[2]; est.prev = null;
+    db.saveSettings({ estSpeed: sp[0] });
+    $$('#estSpeed [data-act=estSpeed]').forEach(b => b.classList.toggle('primary', b === el));
+    toast(`노란 줄 속도: ${sp[1]}`, 1200);
+  };
   actions.sceneLine = el => {
     const i = Number(el.dataset.i);
     if (tapAnchor(i)) return;

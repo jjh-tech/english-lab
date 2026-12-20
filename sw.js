@@ -1,5 +1,5 @@
 // Offline cache for the app shell. Bump VERSION whenever app files change.
-const VERSION = 'v15';
+const VERSION = 'v16';
 const CACHE = 'english-lab-' + VERSION;
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'db.js', 'ai.js', 'speech.js', 'opic-bank.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'];
