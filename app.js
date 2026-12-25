@@ -105,6 +105,8 @@ const routes = [
   [/^#\/ep\/([\w-]+)(?:\/(\d+))?$/, viewEpisode, 'friends'],
   [/^#\/yt$/, viewYtList, 'friends'],
   [/^#\/yt\/(\w+)(?:\/(\w+))?$/, viewYtClip, 'friends'],
+  [/^#\/side$/, viewSideList, 'friends'],
+  [/^#\/side\/(\w+)$/, viewSide, 'friends'],
   [/^#\/review$/, viewReview, 'review'],
   [/^#\/saved$/, viewSaved, 'review'],
   [/^#\/session\/(speak|write)$/, viewSession, 'review'],
@@ -164,6 +166,7 @@ async function viewHome() {
     <div class="list">
       <a href="#/friends" class="chev">📺 프렌즈 쉐도잉<span class="meta">${nEp}편</span></a>
       <a href="#/yt" class="chev">🎬 유튜브 따라 말하기</a>
+      <a href="#/side" class="chev">🍿 영화 옆에 두고 보기</a>
       <a href="#/session/speak" class="chev">🗣 말하기 복습<span class="meta">${due}개</span></a>
       <a href="#/random" class="chev">✍️ 랜덤 작문 연습</a>
       <a href="#/opic" class="chev">🎤 OPIc 스크립트<span class="meta">목표 ${esc(s.opicLevel)}</span></a>
@@ -250,9 +253,6 @@ async function viewEpisode(id, lineArg) {
   const speakers = MAIN.filter(m => ep.lines.some(l => l[0] === m));
   const st = { filter: '', selected: lineArg ? Number(lineArg) : -1, playing: false, token: 0, gap: true, hideMine: true, mode: 'listen',
     view: vidClip && !lineArg ? (s0.epView || 'focus') : 'full' };
-  // how fast the yellow line moves when a video has no timings yet
-  const SPEEDS = [['slow', '🐢 느리게', 0.85], ['mid', '보통', 1], ['fast', '🐇 빠르게', 1.15]];
-  let estMul = (SPEEDS.find(x => x[0] === s0.estSpeed) || SPEEDS[1])[2];
 
   view.innerHTML = `
     <div class="player">
@@ -265,8 +265,9 @@ async function viewEpisode(id, lineArg) {
         <div class="seg-tabs" id="viewTabs">
           <button class="btn sm" data-act="epView" data-v="focus">🎯 현재 대사</button>
           <button class="btn sm" data-act="epView" data-v="full">📜 전체 대본</button></div>
-        <div class="row small est-speed" id="estSpeed" hidden><span class="muted">노란 줄 속도</span>
-          ${SPEEDS.map(([k, label]) => `<button class="btn sm" data-act="estSpeed" data-k="${k}">${label}</button>`).join('')}</div>`
+        <div class="row small est-speed" id="estSpeed" hidden><span class="muted">이 영상 속도</span>
+          <button class="btn sm" data-act="estSpeed" data-d="-0.1">🐢 −</button><b id="estPct"></b><button class="btn sm" data-act="estSpeed" data-d="0.1">+ 🐇</button>
+          <button class="btn sm" data-act="estClear" id="estClear" hidden></button></div>`
       : `<button class="btn soft block small" data-act="ytSearch" style="margin-bottom:8px">🎬 이 화 유튜브 영상 연결하기</button>`}
       <div id="ctrlBox">
       <div class="chips" id="chips">
@@ -410,7 +411,7 @@ async function viewEpisode(id, lineArg) {
     let a = c.start; while (a > 0 && !isBreak(a) && c.start - a < 40) a--;
     if (c.dur > 0) { // a video can run past its scene: show as many lines as fit in its length
       let b = a, w = 0;
-      while (b + 1 < ep.lines.length && w < c.dur * EST_RATE * 1.15 && b - a < 150) { b++; if (ep.lines[b][0]) w += lineWeight(b); }
+      while (b + 1 < ep.lines.length && w < c.dur * EST_RATE * 1.6 && b - a < 150) { b++; if (ep.lines[b][0]) w += lineWeight(b); }
       return { a, b, at: c.start };
     }
     let b = c.start + 1; while (b < ep.lines.length && !isBreak(b) && b - c.start < 45) b++;
@@ -423,34 +424,75 @@ async function viewEpisode(id, lineArg) {
     for (let i = sc.a; i <= sc.b; i++) elAt(i)?.classList.add('scene');
     return sc;
   }
-  // ---- no timings yet: guess the line being spoken from the video time (an even pace of words),
-  // corrected whenever the user taps the line they hear ----
-  const est = { sc: null, idx: [], cum: [], total: 0, rate: 0, t0: 0, w0: 0, prev: null, cur: -1 };
+  // ---- no timings yet: guess the line being spoken from the video time. Every video talks at its own pace, so
+  // the lines the user taps (clip.anchors = [{ i: line, t: seconds }]) and the pace buttons (clip.pace) are kept per video:
+  // between two taps the line moves evenly from one to the other, outside them it goes on at the pace the taps show ----
+  const est = { sc: null, idx: [], cum: [], total: 0, pts: [], rate: EST_RATE, pivot: null, cur: -1 };
   function estReset() {
     const sc = !vidClip?.segs.length && sceneOf(vidClip);
-    Object.assign(est, { sc: sc || null, idx: [], cum: [], total: 0, rate: 0, t0: 1.5, w0: 0, prev: null, cur: -1 });
+    Object.assign(est, { sc: sc || null, idx: [], cum: [], total: 0, pivot: null, cur: -1 });
     if (!sc) return;
     for (let i = sc.a; i <= sc.b; i++) {
       if (!ep.lines[i][0]) continue;
       est.idx.push(i); est.cum.push(est.total);
       est.total += lineWeight(i);
     }
+    estFit();
   }
-  function estAt(t, dur) {
+  function estFit() {
+    est.pts = (vidClip.anchors || []).map(p => ({ t: p.t, w: est.cum[est.idx.indexOf(p.i)] }))
+      .filter(p => p.w != null).sort((x, y) => x.t - y.t);
+    const f = est.pts[0], l = est.pts[est.pts.length - 1];
+    const seen = est.pts.length > 1 && l.t - f.t > 4 ? Math.min(6, Math.max(1, (l.w - f.w) / (l.t - f.t))) : EST_RATE;
+    est.rate = seen * (vidClip.pace || 1);
+  }
+  function estW(t) {
+    const p = est.pts, n = p.length;
+    if (est.pivot && t >= est.pivot.t) return est.pivot.w + (t - est.pivot.t) * est.rate;
+    if (!n) return (t - 1.5) * est.rate;
+    if (t <= p[0].t) return p[0].w - (p[0].t - t) * est.rate;
+    for (let k = 1; k < n; k++) {
+      if (t < p[k].t) return p[k - 1].w + (p[k].w - p[k - 1].w) * (t - p[k - 1].t) / (p[k].t - p[k - 1].t);
+    }
+    return p[n - 1].w + (t - p[n - 1].t) * est.rate;
+  }
+  function estAt(t) {
     if (!est.idx.length) return -1;
-    if (!est.rate) est.rate = EST_RATE * estMul;
-    const w = est.w0 + (t - est.t0) * est.rate;
+    const w = estW(t) + 1e-6;
     let k = 0;
     while (k + 1 < est.cum.length && est.cum[k + 1] <= w) k++;
     return est.idx[k];
   }
   function estAnchor(i, t) {
-    const k = est.idx.indexOf(i);
-    if (k < 0) return false;
-    const w = est.cum[k];
-    if (est.prev && t - est.prev.t > 4 && w > est.prev.w) est.rate = Math.min(6, Math.max(1, (w - est.prev.w) / (t - est.prev.t)));
-    est.prev = { t, w }; est.t0 = t; est.w0 = w;
+    if (!est.idx.includes(i)) return false;
+    // a new tap wins over older ones that say otherwise
+    const keep = (vidClip.anchors || []).filter(p => Math.abs(p.t - t) >= 1.5 && (p.t < t ? p.i < i : p.i > i));
+    vidClip.anchors = [...keep, { i, t: Math.round(t * 10) / 10 }].sort((x, y) => x.t - y.t);
+    if (keep.length) vidClip.pace = 1; // the taps now tell the pace
+    est.pivot = null;
+    estFit(); estSave(); estUi();
     return true;
+  }
+  let estSaving = Promise.resolve();
+  function estSave() {
+    const { id: cid, anchors, pace } = vidClip;
+    estSaving = estSaving.then(async () => {
+      const list = await ytClips();
+      const c = list.find(x => x.id === cid);
+      if (!c) return;
+      c.anchors = anchors || []; c.pace = pace || 1;
+      await db.put('kv', list, 'ytClips');
+    }).catch(e => toast('속도를 저장하지 못했어요: ' + e.message, 4000));
+  }
+  function estUi() {
+    const box = $('#estSpeed');
+    if (!box) return;
+    box.hidden = !est.sc;
+    if (!est.sc) return;
+    $('#estPct').textContent = Math.round(est.rate / EST_RATE * 100) + '%';
+    const n = est.pts.length, b = $('#estClear');
+    b.hidden = !n && (vidClip.pace || 1) === 1;
+    b.textContent = n ? `📍 ${n}곳 맞춤 · 지우기` : '처음으로';
   }
   function showEst(i) {
     if (i < 0) return;
@@ -468,7 +510,7 @@ async function viewEpisode(id, lineArg) {
     if (!est.sc || !vidPlaying() || i < est.sc.a || i > est.sc.b) return false;
     if (!estAnchor(i, vp.getCurrentTime())) return false;
     est.cur = i; showEst(i);
-    toast('여기에 맞췄어요. 이제 이 속도로 따라가요', 1500);
+    toast(est.pts.length > 1 ? `📍 ${est.pts.length}곳 맞춤 — 이 영상 속도를 기억했어요` : '📍 맞췄어요. 조금 뒤에 한 번 더 누르면 속도까지 맞아요', 2000);
     return true;
   }
   function renderFocus() {
@@ -490,7 +532,7 @@ async function viewEpisode(id, lineArg) {
       }
       box.innerHTML = `
         <div class="small muted" style="margin:4px 0 8px">🎬 이 영상의 장면이에요. ▶ 영상을 틀면 대본이 <b>대략</b> 따라 내려가요.<br>
-          어긋나면 재생 중에 <b>지금 들리는 대사를 누르세요</b> — 그 자리와 속도로 다시 맞춰요. (멈춘 상태에서 누르면 듣기·녹음 도구)<br>
+          어긋나면 재생 중에 <b>지금 들리는 대사를 누르세요</b> — 두세 번 누르면 이 영상의 속도를 기억해서 다음에도 그대로 따라가요. (멈춘 상태에서 누르면 듣기·녹음 도구)<br>
           스크립트를 붙여 넣으면 한 줄 한 줄 정확하게 맞출 수 있어요.</div>
         <div class="scene-list">${rows.join('')}</div>
         <div class="row f-btns">
@@ -525,29 +567,28 @@ async function viewEpisode(id, lineArg) {
     view.classList.toggle('focus-mode', focus);
     $$('#viewTabs [data-act=epView]').forEach(b => b.classList.toggle('primary', b.dataset.v === (focus ? 'focus' : 'full')));
     const sc = markScene();
-    const sp = $('#estSpeed');
-    if (sp) {
-      sp.hidden = !est.sc;
-      const cur = (SPEEDS.find(x => x[2] === estMul) || SPEEDS[1])[0];
-      $$('[data-act=estSpeed]', sp).forEach(b => b.classList.toggle('primary', b.dataset.k === cur));
-    }
+    estUi();
     if (focus) renderFocus();
     else if (lastFollow >= 0) setTimeout(() => mark(lastFollow), 50);
     else if (sc && est.cur >= 0) setTimeout(() => mark(est.cur), 50);
     else if (sc && st.selected < 0) setTimeout(() => scrollToVisible(elAt(sc.a), $('.player')), 50);
   }
   actions.estSpeed = el => {
-    const sp = SPEEDS.find(x => x[0] === el.dataset.k) || SPEEDS[1];
+    if (!est.sc) return;
     // keep the line we are on, go on from here at the new pace
-    if (est.sc && vidPlaying() && est.rate) {
-      const t = vp.getCurrentTime();
-      est.w0 = est.w0 + (t - est.t0) * est.rate; est.t0 = t;
-    }
-    est.rate = est.rate ? est.rate / estMul * sp[2] : 0;
-    estMul = sp[2]; est.prev = null;
-    db.saveSettings({ estSpeed: sp[0] });
-    $$('#estSpeed [data-act=estSpeed]').forEach(b => b.classList.toggle('primary', b === el));
-    toast(`노란 줄 속도: ${sp[1]}`, 1200);
+    const t = vReady ? vp.getCurrentTime() : 0, w = estW(t);
+    const learned = est.rate / (vidClip.pace || 1);
+    const pct = Math.min(2.5, Math.max(0.4, Math.round((est.rate / EST_RATE + Number(el.dataset.d)) * 10) / 10));
+    vidClip.pace = pct * EST_RATE / learned;
+    estFit();
+    const last = est.pts[est.pts.length - 1];
+    est.pivot = t > 1.5 && (!last || t > last.t) ? { t, w } : null;
+    estSave(); estUi();
+  };
+  actions.estClear = () => {
+    if (!est.sc || (vidClip.anchors?.length && !confirm('이 영상에 맞춰 둔 속도와 위치를 지울까요?'))) return;
+    vidClip.anchors = []; vidClip.pace = 1; est.pivot = null;
+    estFit(); estSave(); estUi();
   };
   actions.sceneLine = el => {
     const i = Number(el.dataset.i);
@@ -584,7 +625,7 @@ async function viewEpisode(id, lineArg) {
     lastT = t;
     if (!vidClip.segs.length) { // no timings: estimate
       if (!est.sc || !vidPlaying()) return;
-      const i = estAt(t, vp.getDuration());
+      const i = estAt(t);
       if (i !== est.cur) { est.cur = i; showEst(i); }
       return;
     }
@@ -1630,7 +1671,7 @@ async function viewSettings() {
     } catch (err) { toast('❌ ' + err.message, 4000); }
   };
   actions.ytExport = async () => {
-    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created, start, dur }) => ({ id, v, title, ep, segs, created, start, dur }));
+    const clips = (await ytClips()).map(({ id, v, title, ep, segs, created, start, dur, anchors, pace }) => ({ id, v, title, ep, segs, created, start, dur, anchors, pace }));
     if (!clips.length) { toast('아직 추가한 영상이 없어요'); return; }
     const blob = new Blob([JSON.stringify({ app: 'english-lab-yt', version: 1, clips })], { type: 'application/json' });
     const a = document.createElement('a');
@@ -1659,6 +1700,8 @@ async function viewSettings() {
             ep: c.ep || '', segs: Array.isArray(c.segs) ? c.segs : [], created: c.created || Date.now() };
           if (Number.isInteger(c.start)) n.start = c.start;
           if (c.dur > 0) n.dur = c.dur;
+          if (Array.isArray(c.anchors)) n.anchors = c.anchors;
+          if (c.pace > 0) n.pace = c.pace;
           list.push(n);
           added++;
         } else {
@@ -1666,6 +1709,7 @@ async function viewSettings() {
           if (!mine.ep && c.ep) { mine.ep = c.ep; changed = true; }
           if (mine.start == null && Number.isInteger(c.start) && mine.ep === c.ep) { mine.start = c.start; changed = true; }
           if (!mine.segs?.length && c.segs?.length) { mine.segs = c.segs; changed = true; }
+          if (!mine.anchors?.length && c.anchors?.length && mine.ep === c.ep) { mine.anchors = c.anchors; mine.pace = c.pace || 1; changed = true; }
           if (!mine.title && c.title) mine.title = c.title;
           if (!mine.dur && c.dur > 0) mine.dur = c.dur;
           if (changed) filled++; else kept++;
@@ -2238,7 +2282,7 @@ async function viewYtClip(cid, segArg) {
       if (!confirm('다른 화로 바꾸면 대본에 맞춘 구간이 지워져요. 바꿀까요?')) return;
       clip.segs = clip.segs.filter(g => g.idx == null);
     }
-    if (clip.ep !== epId) delete clip.start;
+    if (clip.ep !== epId) { delete clip.start; delete clip.anchors; delete clip.pace; }
     clip.ep = epId;
     ep = await db.get('episodes', epId);
     koArr = (await db.get('kv', 'ko:' + epId)) || [];
@@ -2573,6 +2617,262 @@ async function viewYtClip(cid, segArg) {
     };
     render();
   }
+}
+
+// ================= SIDE BY SIDE: a film plays somewhere else (its own app, TV), this screen only shows the user's own
+// lines next to it, following a clock the user starts together with the film =================
+async function sideShows() { return (await db.get('kv', 'sideShows')) || []; }
+const SP_RE = /^([A-Z][\w.'’ &-]{0,24}):\s+(.+)$/;
+/** Plain script text -> [{sp, text}]. Knows "Name: line" and screenplay style (NAME alone, the line below it). */
+function parsePlainScript(raw) {
+  const out = [];
+  let sp = '', open = null;
+  for (const l0 of String(raw).replace(/\r/g, '').split('\n')) {
+    const l = l0.replace(/\s+/g, ' ').trim();
+    if (!l) { sp = ''; open = null; continue; }
+    const m = l.match(SP_RE);
+    if (m) { open = { sp: m[1], text: m[2] }; out.push(open); sp = ''; continue; }
+    const name = l.replace(/\([^)]*\)/g, '').trim();
+    if (/^[A-Z][A-Z .'’&-]{1,24}$/.test(name) && !/[.!?]$/.test(name)) { sp = name; open = null; continue; }
+    if (sp && open) { open.text += ' ' + l; continue; }
+    open = { sp, text: l };
+    out.push(open);
+  }
+  return out.filter(x => clean(x.text));
+}
+function parseSideText(raw) {
+  const timed = parseTranscript(raw);
+  if (timed.length > 1) return timed.map(x => { const m = x.text.match(SP_RE); return { s: x.s, sp: m ? m[1] : '', text: m ? m[2] : x.text }; });
+  return parsePlainScript(raw);
+}
+function fmtClock(t) {
+  t = Math.max(0, Math.floor(t));
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
+}
+
+async function viewSideList() {
+  setHeader('영화 옆에 두고 보기', { back: true });
+  const shows = await sideShows();
+  view.innerHTML = `
+    <div class="card">
+      <h2>🍿 영화 추가</h2>
+      <p class="small muted">영화는 디즈니+ 같은 앱에서 틀고, 이 화면은 옆에 띄워 두세요 (휴대폰은 화면 분할, 또는 영화는 TV·PC로).
+        대본이 없어도 돼요. 영어 자막을 보면서 연습하고 싶은 대사만 적으면 돼요.</p>
+      <label class="field"><span>제목</span><input type="text" id="sdTitle" placeholder="예: 겨울왕국" autocomplete="off"></label>
+      <details><summary class="small muted">📄 가지고 있는 대본·자막 넣기 (선택)</summary>
+        <textarea id="sdText" style="min-height:90px;margin-top:8px" placeholder="대본이나 자막(.srt/.vtt) 내용을 붙여 넣으세요. 시간이 있으면 그 시간대로 따라가요."></textarea>
+        <button class="btn sm" data-act="pick" style="margin-top:6px">파일에서 불러오기</button>
+        <input type="file" id="sdFile" accept=".srt,.vtt,.txt,text/plain" hidden></details>
+      <button class="btn primary block" data-act="add" style="margin-top:10px">추가</button>
+    </div>
+    ${shows.length ? `<div class="list">${shows.map(c => `<a href="#/side/${c.id}" class="chev"><div class="grow"><div>${esc(c.title)}</div>
+      <div class="small muted">대사 ${c.lines.length}개 · ${fmtClock(c.pos || 0)}까지 봄</div></div></a>`).join('')}</div>` : ''}`;
+  actions.pick = () => $('#sdFile').click();
+  $('#sdFile').onchange = async e => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    $('#sdText').value = await f.text();
+    if (!$('#sdTitle').value) $('#sdTitle').value = f.name.replace(/\.\w+$/, '');
+  };
+  actions.add = async () => {
+    const title = $('#sdTitle').value.trim(), raw = $('#sdText').value;
+    if (!title) { toast('제목을 적어 주세요'); $('#sdTitle').focus(); return; }
+    const lines = parseSideText(raw).map((l, i) => ({ id: i + 1, ...l }));
+    if (raw.trim() && !lines.length) { toast('넣은 글에서 대사를 찾지 못했어요'); return; }
+    const show = { id: uid(), title, created: Date.now(), timed: !lines.length || lines[0].s != null, lines, anchors: [], pos: 0 };
+    await db.put('kv', [show, ...await sideShows()], 'sideShows');
+    go('#/side/' + show.id);
+  };
+}
+
+async function viewSide(sid) {
+  const show = (await sideShows()).find(x => x.id === sid);
+  if (!show) { go('#/side'); return; }
+  setHeader(show.title, { back: true, right: '<button class="btn sm" data-act="del">🗑</button>' });
+  const RATE = 2.3; // same guess as for videos without timings
+  const clock = { on: false, at: show.pos || 0, from: 0 };
+  const now = () => clock.at + (clock.on ? (Date.now() - clock.from) / 1000 : 0);
+  let cur = -1, lock = null, gone = false, saving = Promise.resolve();
+  const save = () => (saving = saving.then(async () => {
+    const list = await sideShows();
+    const k = list.findIndex(x => x.id === sid);
+    if (k >= 0) { list[k] = show; await db.put('kv', list, 'sideShows'); }
+  }).catch(e => toast('저장하지 못했어요: ' + e.message, 4000)));
+
+  view.innerHTML = `
+    <div class="player">
+      <div class="row between"><button class="btn sm" data-act="setTime" title="영화 시간에 맞추기">🕒 <b id="sdClock"></b></button>
+        <span class="row" style="gap:6px"><button class="btn sm" data-act="skip" data-d="-10">−10</button><button class="btn sm" data-act="skip" data-d="-1">−1</button>
+        <button class="btn primary" data-act="toggle" id="sdPlay"></button>
+        <button class="btn sm" data-act="skip" data-d="1">+1</button><button class="btn sm" data-act="skip" data-d="10">+10</button></span></div>
+      ${show.timed ? '<button class="btn soft block small" data-act="note" style="margin-top:8px">✍️ 방금 들은 대사 적기</button>' : ''}
+    </div>
+    <div class="script" id="sdList"></div>`;
+
+  // lines without times: words spread evenly between the lines the user tapped (show.anchors = [{ id, t }])
+  let cum = [];
+  const weigh = () => { let w = 0; cum = show.lines.map(l => { const x = w; w += words(clean(l.text)).length + 2; return x; }); };
+  function lineAt(t) {
+    let k = -1;
+    if (show.timed) { show.lines.forEach((l, i) => { if (l.s <= t + 0.05) k = i; }); return k; }
+    if (!show.lines.length) return -1;
+    const p = show.anchors.map(a => ({ t: a.t, w: cum[show.lines.findIndex(l => l.id === a.id)] }));
+    let w;
+    const n = p.length;
+    if (!n) w = t * RATE;
+    else if (t <= p[0].t) w = p[0].w - (p[0].t - t) * RATE;
+    else if (t >= p[n - 1].t) w = p[n - 1].w + (t - p[n - 1].t) * RATE;
+    else { const j = p.findIndex(x => x.t > t), a = p[j - 1], b = p[j]; w = a.w + (b.w - a.w) * (t - a.t) / (b.t - a.t); }
+    k = 0;
+    while (k + 1 < cum.length && cum[k + 1] <= w + 1e-6) k++;
+    return k;
+  }
+  function render() {
+    weigh();
+    $('#sdList').innerHTML = show.lines.length ? show.lines.map((l, i) => `<div class="ln" data-act="line" data-i="${i}">${l.s != null ? `<span class="small muted">${fmtClock(l.s)}</span> ` : ''}${l.sp ? `<span class="sp ${spClass(l.sp)}">${esc(l.sp)}</span>` : ''}<span class="tx">${fmtLine(l.text)}</span>${l.ko ? `<span class="ko">${esc(l.ko)}</span>` : ''}</div>`).join('')
+      : `<div class="empty small">1. 영화를 틀면서 ▶를 누르세요.<br>2. 연습하고 싶은 대사가 나오면 <b>✍️ 방금 들은 대사 적기</b>를 누르고 영화를 멈추세요.<br>3. 적은 대사를 눌러 듣기·녹음으로 연습하세요.</div>`;
+    cur = -1; tick(false);
+  }
+  function tick(scroll = true) {
+    const t = now();
+    $('#sdClock').textContent = fmtClock(t);
+    const k = lineAt(t);
+    if (k === cur) return;
+    cur = k;
+    $$('#sdList .ln.cur').forEach(x => x.classList.remove('cur'));
+    const el = $(`#sdList .ln[data-i="${k}"]`);
+    if (el) { el.classList.add('cur'); if (scroll && $('#sheet').hidden) scrollToVisible(el, $('.player')); }
+  }
+  function setClock(t) { clock.at = Math.max(0, t); clock.from = Date.now(); show.pos = clock.at; tick(); }
+  async function run(on) {
+    clock.at = now(); clock.from = Date.now(); clock.on = on;
+    $('#sdPlay').textContent = on ? '⏸ 멈춤' : '▶ 시작';
+    show.pos = clock.at; save();
+    try { // keep the phone awake while following
+      if (on) { const l = await navigator.wakeLock?.request('screen'); if (gone || !clock.on) l?.release(); else lock = l; } else { await lock?.release(); lock = null; }
+    } catch { /* not supported */ }
+  }
+  actions.toggle = () => run(!clock.on);
+  actions.skip = el => { setClock(now() + Number(el.dataset.d)); save(); };
+  actions.setTime = () => openSheet(`<h3 style="margin-top:0">🕒 영화 시간에 맞추기</h3>
+    <p class="small muted">영화 화면에 보이는 시간을 적어 주세요. 예: 12:30 또는 1:05:20</p>
+    <input type="text" id="sdT" inputmode="text" value="${fmtClock(show.left && show.total ? show.total - now() : now())}">
+    <label class="small" style="display:block;margin-top:10px"><input type="checkbox" id="sdLeft" ${show.left ? 'checked' : ''}> 남은 시간이에요 (디즈니+처럼 숫자가 줄어드는 경우)</label>
+    <label class="field" id="sdTotBox" style="margin-top:8px"${show.left ? '' : ' hidden'}><span>영화 맨 처음에 보이는 전체 시간</span><input type="text" id="sdTot" placeholder="예: 1:46:41" value="${show.total ? fmtClock(show.total) : ''}"></label>
+    <button class="btn primary block" data-act="ok" style="margin-top:10px">맞추기</button>`, {
+    ok: () => {
+      const sec = v => (/^\d+(:[0-5]?\d){1,2}$/.test(v.trim()) ? v.trim().split(':').reduce((a, x) => a * 60 + Number(x), 0) : null);
+      const t = sec($('#sdT').value), left = $('#sdLeft').checked, total = sec($('#sdTot').value);
+      if (t == null || (left && total == null)) { toast('12:30처럼 적어 주세요'); return; }
+      if (left && t > total) { toast('남은 시간이 전체 시간보다 길어요'); return; }
+      show.left = left; if (left) show.total = total;
+      setClock(left ? total - t : t); save(); closeSheet();
+    },
+  });
+  // (the sheet is drawn by setTime, so listen on the sheet itself)
+  const onLeftBox = e => { if (e.target.id === 'sdLeft') $('#sdTotBox').hidden = !e.target.checked; };
+  $('#sheet').addEventListener('change', onLeftBox);
+  onLeave(() => $('#sheet').removeEventListener('change', onLeftBox));
+  actions.note = () => {
+    const at = Math.max(0, Math.floor(now()) - 3), was = clock.on; // heard a moment ago
+    if (was) run(false);
+    openSheet(`<h3 style="margin-top:0">✍️ 들은 대사 적기 <span class="small muted">${fmtClock(at)}</span></h3>
+      <p class="small muted">시계를 멈췄어요. 영화도 멈추고 적으세요. 다시 볼 때 영화와 ▶를 같이 누르면 돼요.</p>
+      <input type="text" id="sdSp" placeholder="인물 (선택)" autocomplete="off">
+      <textarea id="sdEn" style="margin-top:8px" placeholder="영어 대사"></textarea>
+      <button class="btn primary block" data-act="ok" style="margin-top:8px">저장</button>`, {
+      ok: async () => {
+        const text = $('#sdEn').value.trim();
+        if (!text) { toast('영어 대사를 적어 주세요'); return; }
+        const l = { id: Math.max(0, ...show.lines.map(x => x.id)) + 1, s: at, sp: $('#sdSp').value.trim(), text };
+        show.lines.push(l);
+        show.lines.sort((a, b) => a.s - b.s);
+        await save(); closeSheet();
+        if (gone) return;
+        render(); openLine(l);
+      },
+    });
+    $('#sdEn').focus();
+  };
+  actions.line = el => {
+    const l = show.lines[Number(el.dataset.i)];
+    if (!clock.on) { openLine(l); return; }
+    // running: "this line is being spoken now"
+    const t = now();
+    if (show.timed) setClock(l.s);
+    else {
+      const pos = id => show.lines.findIndex(x => x.id === id), i = pos(l.id);
+      show.anchors = [...show.anchors.filter(a => Math.abs(a.t - t) >= 1.5 && (a.t < t ? pos(a.id) < i : pos(a.id) > i)), { id: l.id, t }].sort((a, b) => a.t - b.t);
+      tick();
+    }
+    save();
+    toast('📍 여기에 맞췄어요', 1200);
+  };
+  actions.del = async () => {
+    if (!confirm(`"${show.title}"과 적어 둔 대사를 지울까요? (문장장에 저장한 문장은 남아요)`)) return;
+    await saving;
+    await db.put('kv', (await sideShows()).filter(x => x.id !== sid), 'sideShows');
+    go('#/side');
+  };
+
+  function openLine(l) {
+    const rec = new Recorder(), key = `side:${sid}:${l.id}`, text = clean(l.text);
+    sheetCleanup = () => { rec.stop(); stopSpeaking(); };
+    const say = rate => speak(text, { speaker: l.sp, rate });
+    const draw = async () => {
+      const card = await db.get('saved', key);
+      openSheet(`
+        <div class="small muted">${l.sp ? `<b>${esc(l.sp)}</b> · ` : ''}${l.s != null ? fmtClock(l.s) : ''}</div>
+        <div class="sheet-line">${fmtLine(l.text)}</div>
+        ${l.ko ? `<div class="ko" style="margin:-6px 0 12px">${esc(l.ko)}</div>` : ''}
+        <div class="tools">
+          <button class="btn" data-act="say"><b>🔊</b>앱 목소리</button>
+          <button class="btn" data-act="slow"><b>🐢</b>느리게</button>
+          <button class="btn" data-act="rec"><b>🎙</b>녹음</button>
+          <button class="btn" data-act="mine" id="sdMine" ${rec.url ? '' : 'disabled'}><b>🎧</b>내 녹음</button>
+          <button class="btn" data-act="card"><b>${card ? '★' : '☆'}</b>${card ? '문장장에 있음' : '문장장에 저장'}</button>
+          <button class="btn" data-act="rm"><b>🗑</b>대사 지우기</button>
+        </div>
+        <p class="small muted">배우 목소리로 다시 들으려면 영화를 ${l.s != null ? `<b>${fmtClock(l.s)}</b>로 ` : ''}되감으세요.</p>
+        <label class="field"><span>한글 뜻${canTranslate ? ' (비우고 저장하면 자동 번역)' : ''}</span><input type="text" id="sdKo" value="${esc(l.ko || '')}"></label>
+        <button class="btn block" data-act="ko">뜻 저장</button>`, {
+        say: () => say(), slow: () => say(0.6),
+        rec: async el => {
+          if (rec.active) { await rec.stop(); el.classList.remove('rec'); el.innerHTML = '<b>🎙</b>다시 녹음'; if ($('#sdMine')) { $('#sdMine').disabled = false; rec.play(); } db.logActivity('shadow'); return; }
+          stopSpeaking();
+          try { await rec.start(); } catch (e) { toast('마이크를 쓸 수 없어요: ' + e.message); return; }
+          el.classList.add('rec'); el.innerHTML = '<b>⏹</b>녹음 끝';
+        },
+        mine: () => { stopSpeaking(); rec.play(); },
+        card: async () => {
+          if (card) await db.del('saved', key);
+          else await db.put('saved', newCard({ id: key, en: text, ko: l.ko || '', speaker: l.sp || '' }));
+          toast(card ? '문장장에서 뺐어요' : '문장장에 저장했어요'); draw();
+        },
+        ko: async el => {
+          l.ko = $('#sdKo').value.trim();
+          if (!l.ko && canTranslate) { busy(el, true, '번역 중…'); try { l.ko = await translateText(text); } catch (e) { toast('번역하지 못했어요: ' + e.message); } }
+          await save();
+          const c = await db.get('saved', key);
+          if (c) { c.ko = l.ko; await db.put('saved', c); }
+          if (gone) return;
+          render(); draw();
+        },
+        rm: async () => {
+          if (!confirm('이 대사를 지울까요?')) return;
+          show.lines = show.lines.filter(x => x !== l); show.anchors = show.anchors.filter(a => a.id !== l.id);
+          await save(); closeSheet(); render();
+        },
+      });
+    };
+    draw();
+  }
+
+  render(); run(false);
+  if (cur >= 0) scrollToVisible($(`#sdList .ln[data-i="${cur}"]`), $('.player'));
+  const timer = setInterval(() => { if (clock.on) tick(); }, 250);
+  onLeave(() => { gone = true; clearInterval(timer); show.pos = now(); clock.on = false; lock?.release?.(); save(); });
 }
 
 // ---------------- boot ----------------

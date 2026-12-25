@@ -238,5 +238,6 @@ body.hide-ko .ko, body.hide-ko .kobar { display: none; }
 .ln.scene { box-shadow: inset 3px 0 0 var(--accent); }
 .scene-list { max-height: 46vh; overflow-y: auto; border: 1px solid var(--line, rgba(127,127,127,.25)); border-radius: 12px; padding: 4px 6px; margin-bottom: 8px; }
 .scene-list .ln { cursor: pointer; }
+#sdTotBox[hidden], .est-speed[hidden], .est-speed [hidden] { display: none; }
 .est-speed { align-items: center; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
 .scene-list .ko { font-size: 13px; }
