@@ -2651,6 +2651,19 @@ function fmtClock(t) {
   return h ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`;
 }
 
+/** The first https link in what was pasted (a share text may have the title around it), '' if none. */
+function findLink(raw) {
+  const m = String(raw).match(/https:\/\/[^\s<>"']+/i);
+  try { return m ? new URL(m[0]).href : ''; } catch { return ''; }
+}
+function filmLink(url) {
+  const u = new URL(url), disney = /(^|\.)disneyplus\.com$/i.test(u.hostname);
+  // on Android ask for the Disney+ app itself; without it the browser opens the same page
+  const href = disney && /Android/i.test(navigator.userAgent)
+    ? `intent://${u.host}${u.pathname}${u.search}#Intent;scheme=https;package=com.disney.disneyplus;S.browser_fallback_url=${encodeURIComponent(u.href)};end` : u.href;
+  return { href, label: disney ? '🏰 디즈니+ 열기' : '🎬 영화 열기', app: href.startsWith('intent:') };
+}
+
 async function viewSideList() {
   setHeader('영화 옆에 두고 보기', { back: true });
   const shows = await sideShows();
@@ -2660,6 +2673,7 @@ async function viewSideList() {
       <p class="small muted">영화는 디즈니+ 같은 앱에서 틀고, 이 화면은 옆에 띄워 두세요 (휴대폰은 화면 분할, 또는 영화는 TV·PC로).
         대본이 없어도 돼요. 영어 자막을 보면서 연습하고 싶은 대사만 적으면 돼요.</p>
       <label class="field"><span>제목</span><input type="text" id="sdTitle" placeholder="예: 겨울왕국" autocomplete="off"></label>
+      <label class="field"><span>영화 링크 (선택) — 디즈니+의 공유 → 링크 복사</span><input type="text" id="sdUrl" placeholder="https://www.disneyplus.com/..." autocomplete="off"></label>
       <details><summary class="small muted">📄 가지고 있는 대본·자막 넣기 (선택)</summary>
         <textarea id="sdText" style="min-height:90px;margin-top:8px" placeholder="대본이나 자막(.srt/.vtt) 내용을 붙여 넣으세요. 시간이 있으면 그 시간대로 따라가요."></textarea>
         <button class="btn sm" data-act="pick" style="margin-top:6px">파일에서 불러오기</button>
@@ -2680,7 +2694,9 @@ async function viewSideList() {
     if (!title) { toast('제목을 적어 주세요'); $('#sdTitle').focus(); return; }
     const lines = parseSideText(raw).map((l, i) => ({ id: i + 1, ...l }));
     if (raw.trim() && !lines.length) { toast('넣은 글에서 대사를 찾지 못했어요'); return; }
-    const show = { id: uid(), title, created: Date.now(), timed: !lines.length || lines[0].s != null, lines, anchors: [], pos: 0 };
+    const url = findLink($('#sdUrl').value);
+    if ($('#sdUrl').value.trim() && !url) { toast('링크는 https://로 시작해야 해요'); $('#sdUrl').focus(); return; }
+    const show = { id: uid(), title, url, created: Date.now(), timed: !lines.length || lines[0].s != null, lines, anchors: [], pos: 0 };
     await db.put('kv', [show, ...await sideShows()], 'sideShows');
     go('#/side/' + show.id);
   };
@@ -2689,7 +2705,7 @@ async function viewSideList() {
 async function viewSide(sid) {
   const show = (await sideShows()).find(x => x.id === sid);
   if (!show) { go('#/side'); return; }
-  setHeader(show.title, { back: true, right: '<button class="btn sm" data-act="del">🗑</button>' });
+  setHeader(show.title, { back: true, right: '<button class="btn sm" data-act="link" title="영화 링크">🔗</button> <button class="btn sm" data-act="del">🗑</button>' });
   const RATE = 2.3; // same guess as for videos without timings
   const clock = { on: false, at: show.pos || 0, from: 0 };
   const now = () => clock.at + (clock.on ? (Date.now() - clock.from) / 1000 : 0);
@@ -2706,7 +2722,7 @@ async function viewSide(sid) {
         <span class="row" style="gap:6px"><button class="btn sm" data-act="skip" data-d="-10">−10</button><button class="btn sm" data-act="skip" data-d="-1">−1</button>
         <button class="btn primary" data-act="toggle" id="sdPlay"></button>
         <button class="btn sm" data-act="skip" data-d="1">+1</button><button class="btn sm" data-act="skip" data-d="10">+10</button></span></div>
-      ${show.timed ? '<button class="btn soft block small" data-act="note" style="margin-top:8px">✍️ 방금 들은 대사 적기</button>' : ''}
+      <div class="row" style="margin-top:8px;gap:6px;flex-wrap:nowrap">${show.timed ? '<button class="btn soft small grow" data-act="note">✍️ 방금 들은 대사 적기</button>' : ''}<span id="sdOpen"></span></div>
     </div>
     <div class="script" id="sdList"></div>`;
 
@@ -2753,6 +2769,20 @@ async function viewSide(sid) {
       if (on) { const l = await navigator.wakeLock?.request('screen'); if (gone || !clock.on) l?.release(); else lock = l; } else { await lock?.release(); lock = null; }
     } catch { /* not supported */ }
   }
+  function drawLink() {
+    const f = show.url && filmLink(show.url);
+    $('#sdOpen').innerHTML = f ? `<a class="btn small" style="white-space:nowrap" href="${esc(f.href)}"${f.app ? '' : ' target="_blank" rel="noopener"'}>${f.label}</a>` : '';
+  }
+  actions.link = () => openSheet(`<h3 style="margin-top:0">🔗 영화 링크</h3>
+    <p class="small muted">디즈니+에서 영화 화면의 <b>공유 → 링크 복사</b>를 한 뒤 붙여 넣어 주세요. 비워 두면 버튼이 사라져요.</p>
+    <input type="text" id="sdUrl2" value="${esc(show.url || '')}" placeholder="https://www.disneyplus.com/..." autocomplete="off">
+    <button class="btn primary block" data-act="ok" style="margin-top:10px">저장</button>`, {
+    ok: () => {
+      const raw = $('#sdUrl2').value.trim(), url = findLink(raw);
+      if (raw && !url) { toast('링크는 https://로 시작해야 해요'); return; }
+      show.url = url; save(); drawLink(); closeSheet();
+    },
+  });
   actions.toggle = () => run(!clock.on);
   actions.skip = el => { setClock(now() + Number(el.dataset.d)); save(); };
   actions.setTime = () => openSheet(`<h3 style="margin-top:0">🕒 영화 시간에 맞추기</h3>
@@ -2869,7 +2899,7 @@ async function viewSide(sid) {
     draw();
   }
 
-  render(); run(false);
+  drawLink(); render(); run(false);
   if (cur >= 0) scrollToVisible($(`#sdList .ln[data-i="${cur}"]`), $('.player'));
   const timer = setInterval(() => { if (clock.on) tick(); }, 250);
   onLeave(() => { gone = true; clearInterval(timer); show.pos = now(); clock.on = false; lock?.release?.(); save(); });
